@@ -187,7 +187,7 @@ def _get_bt_catalyst_engine(universe_syms) -> CatalystEngine:
     return _BT_CATALYST_ENGINE
 
 
-def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool = True, symbol_filter: str | None = None, day_equity: float = BASE_CAPITAL):
+def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool = True, symbol_filter: str | None = None, day_equity: float = BASE_CAPITAL, *, replay=None):
     t0 = time.time()
     active_eq = float(day_equity) if COMPOUND_EQUITY else BASE_CAPITAL
     slot_cap = round(active_eq * DEPLOYABLE_CAPITAL_PCT, 2)
@@ -211,8 +211,8 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
     atr_by_sym_ts = {}
     breadth_tot = defaultdict(int)
     breadth_grn = defaultdict(int)
-    cat_engine = _get_bt_catalyst_engine(historical_data.keys()) if (ENABLE_P8_CATALYST or ENABLE_STAIR_SLEEVE) else None
-    stair_tracker = StairTracker() if ENABLE_STAIR_SLEEVE else None
+    cat_engine = _get_bt_catalyst_engine(historical_data.keys()) if replay is None and (ENABLE_P8_CATALYST or ENABLE_STAIR_SLEEVE) else None
+    stair_tracker = StairTracker() if replay is None and ENABLE_STAIR_SLEEVE else None
     raw_stair_by_ts = defaultdict(list)
     gain_by_ts = defaultdict(dict)
 
@@ -333,7 +333,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 if 2.5 <= gp <= 12.0 and dg_gap <= GAP_0916_MAX_DAY_GAIN_PCT and ot >= 10000000.0 and close_p >= open_p and close_p <= MAX_ENTRY_PRICE and bar_idx + 1 < len(session_bars):
                     triggered = True
                     nxt_bar = session_bars[bar_idx + 1]
-                    e_ts = str(nxt_bar.get("timestamp", ts))
+                    e_ts = ts if replay is not None else str(nxt_bar.get("timestamp", ts))
                     sc = max(rvol, 2.0) * max(((close_p - prev_close) / prev_close) * 100.0, 0.1)
                     synthetic_gap = SpikeAlert(
                         symbol=sym,
@@ -859,6 +859,8 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
     sl_count = 0
     short_count = 0
     for ts in sorted(alerts_by_minute.keys()):
+        if replay is not None and ts < active_exit_ts:
+            continue
         if active_exit_ts and ts >= active_exit_ts:
             active_exit_ts = ""
             if (day_loss_cap + realized_pnl_today) < min_rem_loss or (DAILY_PROFIT_LOCK_INR and realized_pnl_today >= DAILY_PROFIT_LOCK_INR - 1.0):
@@ -965,17 +967,26 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 else:
                     rem_room = max((day_loss_cap + realized_pnl_today) - (active_eq * 0.0006), 0.0)
                     eff_slot = min(base_slot, rem_room / (sl_est / 100.0)) if sl_est > 0 else base_slot
-                qty = int(eff_slot // a.current_price)
-                if qty < 1:
-                    if verbose:
-                        print(f"  #{rank_idx:<2} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f} | Gain: {a.price_change_pct:+6.2f}% | RVOL: {a.rvol:6.2f}x | Score: {score:8.2f}  --> [SKIPPED: Safe slot ₹{eff_slot:,.0f} < share price]")
-                    continue
-                exit_ts, exit_px, peak_px, pnl_val, reason = simulate_trade_outcome(a.symbol, ts, a.current_price, qty, atr_val)
-                tr_fee = (a.current_price * qty) * (HDFC_MIS_COST_RATE if a.direction in ("ORL BREAKDOWN SHORT", "TOP LOSER SHORT") else HDFC_ALL_IN_COST_RATE)
+                buy_ts, buy_price = ts, a.current_price
+                if replay is not None:
+                    trade = replay.simulate(a, ts, eff_slot, atr_val, day_loss_cap + realized_pnl_today)
+                    if trade is None:
+                        continue
+                    buy_ts, buy_price, qty, exit_ts, exit_px, peak_px, reason = trade
+                    pnl_val = (exit_px - buy_price) * qty
+                    tr_fee = buy_price * qty * HDFC_ALL_IN_COST_RATE
+                else:
+                    qty = int(eff_slot // a.current_price)
+                    if qty < 1:
+                        if verbose:
+                            print(f"  #{rank_idx:<2} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f} | Gain: {a.price_change_pct:+6.2f}% | RVOL: {a.rvol:6.2f}x | Score: {score:8.2f}  --> [SKIPPED: Safe slot ₹{eff_slot:,.0f} < share price]")
+                        continue
+                    exit_ts, exit_px, peak_px, pnl_val, reason = simulate_trade_outcome(a.symbol, ts, a.current_price, qty, atr_val)
+                    tr_fee = (a.current_price * qty) * (HDFC_MIS_COST_RATE if a.direction in ("ORL BREAKDOWN SHORT", "TOP LOSER SHORT") else HDFC_ALL_IN_COST_RATE)
                 prev_net_today = realized_net_today
                 realized_pnl_today += pnl_val
                 realized_net_today += (pnl_val - tr_fee)
-                if "SL(" in str(reason):
+                if reason == "SL" or "SL(" in str(reason):
                     sl_count += 1
                     if is_exc_trade or (giveback_guard_inr > 0 and prev_net_today >= giveback_guard_inr):
                         halted_today = True
@@ -984,9 +995,9 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 active_exit_ts = exit_ts
                 bought_trades.append({
                     "symbol": a.symbol,
-                    "buy_ts": ts,
+                    "buy_ts": buy_ts,
                     "exit_ts": exit_ts,
-                    "buy_price": a.current_price,
+                    "buy_price": buy_price,
                     "exit_price": exit_px,
                     "peak_price": peak_px,
                     "qty": qty,

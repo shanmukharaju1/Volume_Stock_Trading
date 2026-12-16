@@ -1,0 +1,147 @@
+InvestRight paper trial | 17 December 2026
+Research run on 16 December 2026 | INR | All times IST
+
+Use the existing dynamic exits for a forward paper trial. The results are
+concentrated in a few winners. There is no independent holdout period.
+The replay used Yahoo Finance NSE one-minute data solely for testing.
+The paper launcher uses InvestRight only and cannot route orders.
+
+PORTFOLIO COMPARISON
+Dynamic keeps the original exit logic. TOP5m exits a TOP trade at the next
+open if its fifth minute closes below the entry price. All5m applies that
+rule to every long. The number in bps is the assumed slippage on each side.
+DD measures the largest drop between daily equity closes from a prior peak.
+Ex best 3 removes the three highest-net days of each row independently.
+
+Exit      bps  Days Trades  Green         Net         DD      Worst    Ex best 3
+Dynamic     5     19     35     11   18,709.58   3,439.54  -2,191.34       141.61
+TOP5m       5     19     36     10   12,588.48   3,285.97  -2,191.34    -3,935.26
+All5m       5     19     39     10   11,657.18   4,580.13  -2,416.54    -4,866.56
+Dynamic    10     19     35     11   17,007.75   3,511.22  -2,290.86    -1,261.97
+TOP5m      10     19     36     10   10,161.97   3,451.17  -2,290.86    -5,960.96
+All5m      10     19     39     10    9,029.75   4,896.92  -2,458.38    -7,093.18
+
+The three strongest dynamic days at 5 bps were 11, 7 and 8 December.
+Only 15 of 35 trades made money. On 7 December, BBOX made 7,244.12
+with dynamic exits and lost 358.48 under the TOP5m rule. Those are two
+simulated outcomes on one stock. They help explain the comparison.
+
+DAILY NET AFTER MODELED COSTS
+Date          Dynamic 5     TOP5m 5     All5m 5  Dynamic 10    TOP5m 10    All5m 10
+2026-11-18      876.71      876.71      876.71      777.47      777.47      777.47
+2026-11-19   -1,098.05   -1,098.05   -2,163.59   -1,163.89   -1,163.89   -2,458.38
+2026-11-20   -2,187.92   -2,187.92   -2,416.54   -2,287.28   -2,287.28   -2,438.54
+2026-11-23      587.99    1,899.33    1,899.33      917.32    1,699.31    1,699.31
+2026-11-25    1,449.78    2,113.46    2,113.46    1,313.49    1,929.41    1,929.41
+2026-11-26   -2,191.34   -2,191.34   -2,191.34   -2,290.86   -2,290.86   -2,290.86
+2026-11-27    3,094.14    3,094.14    3,094.14    2,906.04    2,906.04    2,906.04
+2026-12-01    4,254.21    4,254.21    4,254.21    4,052.15    4,052.15    4,052.15
+2026-12-02   -2,185.86   -2,185.86   -2,185.86   -2,285.13   -2,285.13   -2,285.13
+2026-12-03    1,845.93    1,352.41    1,715.27    1,696.58    1,105.00    1,418.53
+2026-12-04     -222.16     -222.16     -222.16     -370.80     -370.80     -370.80
+2026-12-07    6,298.44   -1,304.16   -1,304.16    6,198.94   -1,453.17   -1,453.17
+2026-12-08    5,055.49    5,055.49    5,055.49    4,906.34    4,906.34    4,906.34
+2026-12-09   -2,037.82   -2,037.82   -2,037.82   -2,186.68   -2,186.68   -2,186.68
+2026-12-10   -1,097.16   -1,097.16   -1,097.16   -1,146.99   -1,146.99   -1,146.99
+2026-12-11    7,214.04    7,214.04    7,214.04    7,164.44    7,164.44    7,164.44
+2026-12-14    1,091.09    1,091.09    1,091.09      991.63      991.63      991.63
+2026-12-15      144.50      144.50      144.50       94.76       94.76       94.76
+2026-12-16   -2,182.43   -2,182.43   -2,182.43   -2,279.78   -2,279.78   -2,279.78
+
+DYNAMIC TRADES AT 5 BPS
+Date        Symbol         Signal     Entry Exit      Qty        Buy       Sell     Net INR   Reason
+2026-11-18  INOXINDIA      [TOP]      09:38 10:38     48   2055.227   2076.661      876.71   decay
+2026-11-19  ITCHOTELS      [VOL]      09:45 14:00    543    183.212    181.472   -1,098.05   SL
+2026-11-20  TATACHEM       [TOP]      09:49 09:51    146    678.139    671.700   -1,092.80   SL
+2026-11-20  THYROCARE      [VOL]      09:52 10:02    189    524.962    519.978   -1,095.12   SL
+2026-11-23  THOMASCOOK     [TOP]      09:40 09:54    790    125.803    128.737    2,164.71   trail
+2026-11-23  ECLERX         [EXC-TOP]  09:57 10:17     64   1552.876   1530.634   -1,576.72   SL
+2026-11-25  GREAVESCOT     [TOP]      09:43 10:44    332    298.849    306.864    2,507.81   decay
+2026-11-25  CEATLTD        [TOP]      12:17 13:41     26   3686.843   3651.834   -1,058.03   SL
+2026-11-26  V2RETAIL       [TOP]      09:38 09:40    630    157.779    156.281   -1,097.13   SL
+2026-11-26  ACE            [VOL]      09:44 09:47     79   1254.877   1242.961   -1,094.21   SL
+2026-11-27  PRAJIND        [VOL]      09:45 09:57    421    236.168    241.547    2,111.30   trail
+2026-11-27  PARAS          [VOL]      10:09 11:17     76   1299.449   1314.385      982.84   decay
+2026-12-01  HEGAM          [TOP]      09:37 09:43    330    301.451    302.354      144.87   BE
+2026-12-01  PFOCUS         [VOL]      09:49 09:50    418    237.649    235.392   -1,096.43   SL
+2026-12-01  CARBORUNIV     [VOL]      09:53 11:06     93   1068.134   1125.757    5,205.77   trail
+2026-12-02  THELEELA       [TOP]      09:41 11:23    134    737.118    730.119   -1,090.22   SL
+2026-12-02  AEQUS          [TOP]      12:29 12:33    416    238.619    236.353   -1,095.64   SL
+2026-12-03  SHAKTIPUMP     [GAP]      09:16 10:46    260    381.291    393.094    2,916.12   gap_trail
+2026-12-03  THERMAX        [EXC-TOP]  11:00 11:44     33   2938.168   2910.269   -1,070.19   SL
+2026-12-04  SGMART         [TOP]      09:53 10:53    124    801.150    809.245      850.57   decay
+2026-12-04  INOXINDIA      [VOL]      11:03 11:04     41   2370.485   2347.976   -1,072.73   SL
+2026-12-07  HGINFRA        [GAP]      09:16 09:16    236    420.110    416.751     -945.68   SL
+2026-12-07  BBOX           [TOP]      12:13 13:17    101    983.591   1056.832    7,244.12   target
+2026-12-08  BECTORFOOD     [VOL]      09:47 09:48    404    245.713    243.380   -1,095.67   SL
+2026-12-08  HSCL           [VOL]      10:13 11:00    170    584.292    627.800    7,243.17   target
+2026-12-08  RATEGAIN       [TOP]      11:36 11:39    147    673.036    666.645   -1,092.01   SL
+2026-12-09  ZENTEC         [TOP]      09:39 09:42     49   2015.807   1996.666   -1,090.22   SL
+2026-12-09  BBOX           [VOL]      09:47 10:08     89   1115.007   1118.350      144.51   BE
+2026-12-09  GOKEX          [TOP]      12:31 13:42    112    883.442    875.053   -1,092.11   SL
+2026-12-10  MIDHANI        [TOP]      09:49 10:02    238    417.659    413.693   -1,097.16   SL
+2026-12-11  BANCOINDIA     [VOL]      09:56 10:21    135    732.816    787.384    7,214.04   target
+2026-12-14  CAMS           [VOL]      09:50 10:50    131    753.877    763.368    1,091.09   decay
+2026-12-15  GOLDIAM        [TOP]      10:08 11:01    322    308.154    309.078      144.50   BE
+2026-12-16  POLYMED        [TOP]      09:41 09:44     56   1754.777   1738.114   -1,084.63   SL
+2026-12-16  PARADEEP       [VOL]      09:53 09:55    647    153.727    152.267   -1,097.80   SL
+
+SENSITIVITY TO MISSING HISTORY
+This run starts volume and volatility indicators with no prior bars.
+It retains the prior close proxy. It uses the same dates as the main table.
+Exit      bps  Days Trades  Green         Net         DD      Worst    Ex best 3
+Dynamic     5     19     35     11   18,708.12   3,439.54  -2,191.34       141.61
+TOP5m       5     19     36     10   12,587.02   3,285.97  -2,191.34    -3,936.72
+All5m       5     19     39     10   11,655.72   4,580.13  -2,416.54    -4,868.02
+Dynamic    10     19     35     11   17,006.21   3,511.22  -2,290.86    -1,261.97
+TOP5m      10     19     36     10   10,160.43   3,451.17  -2,290.86    -5,962.50
+All5m      10     19     39     10    9,028.21   4,896.92  -2,458.38    -7,094.72
+
+FULL-DAY SUBSET
+Only stocks with all 375 minutes on each test date qualify. This rule
+uses information available after the close, so it is a diagnostic only.
+It changes the ranking universe. TOP5m edges ahead at 5 bps and falls
+behind at 10 bps. The relative performance depends on data and costs.
+Exit      bps  Days Trades  Green         Net         DD      Worst    Ex best 3
+Dynamic     5     20     40     12   20,394.53   3,134.98  -2,191.34       357.63
+TOP5m       5     20     41     12   20,682.38   3,134.98  -2,191.34     3,640.09
+All5m       5     20     45     11   16,264.60   3,134.98  -2,191.34      -777.69
+Dynamic    10     20     40     12   18,470.39   3,333.67  -2,290.86    -1,126.94
+TOP5m      10     20     40     12   16,504.34   3,333.67  -2,290.86       -87.46
+All5m      10     20     44     11   11,767.59   3,333.67  -2,290.86    -4,824.21
+
+DATA AND EXECUTION ASSUMPTIONS
+
+* The 742-symbol watchlist comes from the current token map. Constituents
+  were not reconstructed point in time. No day has all minutes for all stocks.
+* The 17 November session seeds the first prior close. From 18 November
+  through 16 December, the main run requires a complete prior 30-minute
+  closing window with positive aggregate volume to estimate prior close.
+  It checks for continuous bars from 09:15 through each entry. On the
+  19 compared dates, 477 to 713 stocks per day had usable prior closes.
+  Missing minutes can still change cross-sectional rankings and breadth.
+* On 30 November, E2E had missing observations during a simulated trade.
+  That date was dropped from all matched comparisons. Including the
+  uncertain fills brings the dynamic 5 bps net to about INR 17,510.
+* The replay adapted backtest_ranked.py at 40868b1. It used ranked long
+  signals, one position, INR 100,000 fixed base, INR 99,500 maximum slot,
+  up to three trades, and the two-stop and daily risk rules. It disabled
+  filing catalysts and staircase signals because their inputs were missing.
+* Simulated entries use next-minute opens after the completed signal.
+  Stops use prior peaks, take the opening price on adverse gaps and take
+  priority if both a stop and target fall within one bar. Raw exits must
+  be within the observed bar. This corrects unrealistic fills in the old
+  simulation. Slippage is then applied. Fees use the repo's CNC assumption
+  of 0.1542% once on buy value. Actual charges and liquidity are unverified.
+  The INR 2,000 loss trigger acts on gross P&L. Gaps and costs can take
+  the net loss past this threshold.
+
+REPRODUCIBILITY
+
+The historical comparison used a separate Yahoo research dataset.
+The repository comparison tool reads local InvestRight bars only.
+The same strategy and execution model were tested on the historical
+watchlist before release. Rounding net amounts by trade or by date can
+change daily totals by one paisa. Live quote timing and the paper data
+quality checks cannot be reproduced from minute bars. See INVESTRIGHT.md
+for the current commands and limitations.

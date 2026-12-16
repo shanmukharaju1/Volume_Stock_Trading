@@ -216,7 +216,7 @@ class PaperTrader:
         self._load_state()
 
         # Purge any leftover positions from prior trading dates
-        today_prefix = __import__('datetime').datetime.now(__import__('datetime').timezone(__import__('datetime').timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+        today_prefix = self.current_day
         for _sym in list(self.open_positions.keys()):
             _pos = self.open_positions[_sym]
             _et = str(getattr(_pos, "entry_time", ""))
@@ -268,6 +268,8 @@ class PaperTrader:
             "capital": self.capital,
             "current_day": self.current_day,
             "day_pnl": self.day_pnl,
+            "day_net_pnl": self.day_net_pnl,
+            "halted": self.halted_for_day,
             "day_trades": self.day_trades,
             "day_sl": self.day_sl,
             "day_shorts": self.day_shorts,
@@ -288,6 +290,7 @@ class PaperTrader:
                 data = json.load(f)
             self.capital = float(data.get("capital", self.capital))
             self.day_pnl = data.get("day_pnl", {})
+            self.day_net_pnl = data.get("day_net_pnl", {})
             self.day_trades = data.get("day_trades", {})
             self.day_sl = data.get("day_sl", {})
             self.day_shorts = data.get("day_shorts", {})
@@ -304,13 +307,14 @@ class PaperTrader:
             self.sl_today = int(self.day_sl.get(today_str, 0))
             self.traded_syms_today = set(self.day_traded_syms.get(today_str, []))
             self.realized_pnl_today = float(self.day_pnl.get(today_str, 0.0))
-            self.halted_for_day = (
+            self.realized_net_today = float(self.day_net_pnl.get(today_str, 0.0))
+            self.halted_for_day = (data.get("current_day") == today_str and data.get("halted", False)) or (
                 (self.max_daily_loss_inr + self.realized_pnl_today) < (self.max_daily_loss_inr * 0.30)
                 or self.sl_today >= self.max_sl_per_day
                 or (self.daily_profit_lock_inr > 0 and self.realized_pnl_today >= self.daily_profit_lock_inr - 1.0)
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"Unable to restore paper state from {self.state_file}") from exc
 
     def _slip(self) -> float:
         return (self.cost_model.slippage_bps / 10000.0) if self.cost_model else 0.0

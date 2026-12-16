@@ -1,4 +1,71 @@
-# InvestRight one-minute capture
+# InvestRight paper sessions
+
+This release only supports simulated trading and quote recording. The dedicated
+paper command replaces the date-specific paper_dec17.py download. Use one tracker
+at a time in the existing virtual environment. No separate file download is needed.
+
+## Run a session
+
+1. Run `python stream_tracker.py --check` offline to test the symbol mapping,
+   journal, paper fills, restart and loss halt.
+2. On a regular trading day around 09:00 IST, run `python auth.py`.
+3. Run `python -u stream_tracker.py --paper` before 09:15 IST. Check for
+   PAPER ONLY, successful subscriptions, increasing quote counts and zero errors.
+   Keep the terminal and network active until the close sweep at 15:30 IST.
+4. Review `logs/paper_YYYY-MM-DD/trades.csv` and `python backtest_ranked.py --coverage`.
+   Use the closing rows' trade_pnl values for net rupees. The percentage is gross.
+   The closing row already includes entry costs. Skip OPEN rows when summing P&L.
+
+Each date starts with INR 100,000 of simulated capital, one long position,
+up to INR 99,500 per slot, at most three entries and a two-stop halt.
+The INR 2,000 gross loss trigger can be exceeded by costs and price jumps.
+The trial uses dynamic exits, a 0.1542% cost allowance on buy value and
+0.05% slippage per side. Short, catalyst and staircase trades are off.
+Running without arguments retains the original paper strategy settings.
+
+The new mode waits two seconds into the next minute. It requires a price
+received in the last minute and a reference close for at least 80% of
+the mapped universe. Candidate symbols need continuous observed minutes
+from 09:15 and a quote from the new minute no more than five seconds old.
+Starting late or losing the feed can mean no entries. The simulator attempts
+a close on the first quote from 15:29. Flag any interrupted session or
+EOD_1530_FALLBACK price as unreliable. Same-day restart restores paper
+positions and limits from state.json. Missed prices cannot be recovered.
+The session ends at 15:30 and never starts another day automatically.
+
+## Compare exits offline
+
+After recording consecutive sessions, run `python compare_exits.py`.
+This reads only the local InvestRight archive and writes `logs/exits.csv`.
+Review prior_session for missing dates and excluded for incomplete trades.
+An entire missing session cannot be inferred from this archive. Rankings
+depend on available symbols. The tool requires the previous 30 closing
+minutes, uses next-minute entries and compares dynamic exits against two
+five-minute weakness exits at two slippage assumptions. The optional
+`--complete-only` changes the universe with hindsight and writes
+`logs/complete_exits.csv`. The standard backtest command retains its
+original execution assumptions.
+
+See [the December simulation](research/exit_comparison_20261216.txt) for
+the historical Yahoo test. Raw Yahoo data stays outside the application.
+Run `python -m unittest -v test_investright test_paper_session` for offline tests.
+
+## Live readiness
+
+Real submissions and cancellations are disabled in this release. There is
+no timed activation. A future release needs a separate manual decision and
+an agreed daily loss limit. The delivery entry ceiling is INR 100,000 of
+order value before charges. It does not set a maximum possible loss.
+Confirm InvestRight order permissions and applicable API requirements first.
+Validate actual order-status payloads, duplicate prevention, partial fills,
+disconnects, rejected exits, reconciliation against holdings after a restart
+and end-of-day handling in a broker-supported test environment.
+An unresolved order freezes the local position for manual review. This
+cannot close exchange exposure. Check open orders, filled quantities and
+holdings directly with the broker before any further action. Keep the
+reconciliation files intact.
+
+## InvestRight one-minute capture
 
 Use the project's existing Python environment and InvestRight login. The recorder reads
 the mapped NSE instruments from token_map.json. No historical API is assumed.
@@ -29,5 +96,5 @@ the mapped NSE instruments from token_map.json. No historical API is assumed.
 * A warning about a missing closing candle means an estimated EOD price is still
   in that backtest. Check the underlying trade before relying on the result.
 * This archive grows over time. Back it up while the tracker is stopped. Existing
-  local signal settings and live order handling are unchanged. Run
+  data caches remain local. Run
   `python -m unittest -v test_investright` for offline regression checks.

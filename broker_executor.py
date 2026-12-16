@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import math
 import time
 from decimal import Decimal, ROUND_HALF_UP
 import requests
@@ -15,7 +16,10 @@ LIVE_DAILY_STATE_FILE = BASE_DIR / "live_daily_state.json"
 HDFC_ALL_IN_COST_RATE = 0.001542
 HDFC_MASTER_CACHE = BASE_DIR / "hdfc_security_master.csv"
 ENTRY_SLIPPAGE_PCT = 0.0005  # +0.05% max entry cap (protects 0.55%-0.75% early stops)
-EXIT_SLIPPAGE_PCT = 0.002    # -0.20% exit buffer (ensures immediate SL / 15:29 EOD fills before 15:30 close)
+EXIT_SLIPPAGE_PCT = 0.002    # A limit order may remain open even with this buffer.
+MAX_ENTRY_NOTIONAL = Decimal("100000")
+# This release is paper-only. No timer, CLI flag or stored token can authorize real orders.
+LIVE_ORDERS_APPROVED = False
 
 
 def round_to_tick(price: float, tick_paise: int = 5) -> float:
@@ -29,7 +33,7 @@ def round_to_tick(price: float, tick_paise: int = 5) -> float:
 class HDFCBrokerExecutor:
     def __init__(
         self,
-        is_live: bool = True,
+        is_live: bool = False,
         max_slots: int = 1,
         slot_amount: float = 100000.0,
         max_trades_per_day: int = 3,
@@ -74,7 +78,10 @@ class HDFCBrokerExecutor:
         weak_breadth_exc_min_breadth: float = 0.35,
         weak_breadth_exc_slot_mult: float = 1.0,
     ):
+        if is_live and not LIVE_ORDERS_APPROVED:
+            raise RuntimeError("Paper-only release. Live orders require a separate manual decision.")
         self.is_live = is_live
+        self.reconciliation = None
         self.max_slots = max_slots
         self.slot_amount = slot_amount
         self.max_trades_per_day = max_trades_per_day
@@ -147,6 +154,8 @@ class HDFCBrokerExecutor:
             return
         try:
             data = json.loads(LIVE_DAILY_STATE_FILE.read_text(encoding="utf-8"))
+            if data.get("reconciliation") or data.get("open_positions"):
+                raise RuntimeError("Reconcile open orders and positions in InvestRight before restarting.")
             if data.get("date") != today_str:
                 return
             self.trades_today = int(data.get("trades_today", 0))
@@ -161,8 +170,8 @@ class HDFCBrokerExecutor:
                 or (self.daily_profit_lock_inr > 0 and self.realized_pnl_today >= self.daily_profit_lock_inr - 1.0)
             )
             print(f"[+] Restored {today_str} live state: Trades={self.trades_today}/{self.max_trades_per_day}, SL={self.sl_today}/{self.max_sl_per_day}, Realized=₹{self.realized_pnl_today:+,.2f}, Halted={self.halted_for_day}")
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError("Unsafe live state. Check broker orders and holdings before restarting.") from exc
 
     def _save_daily_state(self) -> None:
         today_str = now_ist().strftime("%Y-%m-%d")
@@ -170,6 +179,8 @@ class HDFCBrokerExecutor:
         tmp.write_text(
             json.dumps({
                 "date": today_str,
+                "reconciliation": self.reconciliation,
+                "open_positions": self.open_positions,
                 "trades_today": self.trades_today,
                 "short_trades_today": self.short_trades_today,
                 "sl_today": self.sl_today,
@@ -320,6 +331,8 @@ class HDFCBrokerExecutor:
         return mapping
 
     def can_open_new_trade(self) -> tuple[bool, str]:
+        if self.reconciliation:
+            return False, "Reconcile order status in InvestRight."
         if self.daily_profit_lock_inr and self.realized_pnl_today >= self.daily_profit_lock_inr - 1.0:
             self.halted_for_day = True
             return False, f"Daily profit target reached (Realized P&L: ₹{self.realized_pnl_today:+,.2f} >= +₹{self.daily_profit_lock_inr:,.0f})"
@@ -336,6 +349,12 @@ class HDFCBrokerExecutor:
         return True, "OK"
 
     def _send_order(self, security_id: str, side: str, quantity: int, limit_price: float, product: str = "DELIVERY") -> tuple[bool, str]:
+        if not self.is_live or not LIVE_ORDERS_APPROVED or self.reconciliation:
+            return False, "Order routing disabled or reconciliation pending"
+        if product != "DELIVERY" or quantity <= 0 or not math.isfinite(limit_price) or limit_price <= 0:
+            return False, "Unsupported order"
+        if side == "BUY" and Decimal(str(limit_price)) * quantity > MAX_ENTRY_NOTIONAL:
+            return False, "Entry exceeds maximum notional"
         try:
             headers = get_auth_headers()
         except PermissionError as e:
@@ -356,6 +375,9 @@ class HDFCBrokerExecutor:
         }
 
         try:
+            # Persist intent before network I/O. A timeout is not evidence of rejection.
+            self.reconciliation = dict(security_id=security_id, side=side, quantity=quantity, price=limit_price)
+            self._save_daily_state()
             resp = requests.post(
                 ORDERS_ENDPOINT,
                 params={"api_key": API_KEY},
@@ -380,6 +402,8 @@ class HDFCBrokerExecutor:
             )
 
             if resp.status_code in (200, 201) and (status_str in ("success", "complete") or order_id):
+                self.reconciliation["order_id"] = order_id
+                self._save_daily_state()
                 return True, (order_id or "SUBMITTED")
             err_msg = res_data.get("message") or res_data.get("error") or raw_text or "<empty body>"
             return False, f"HTTP {resp.status_code}: {err_msg}"
@@ -407,6 +431,8 @@ class HDFCBrokerExecutor:
             pass
 
     def _cancel_order(self, order_id: str) -> tuple[bool, str]:
+        if not self.is_live or not LIVE_ORDERS_APPROVED:
+            return False, "Order routing disabled"
         try:
             headers = get_auth_headers()
             resp = requests.delete(
@@ -427,44 +453,60 @@ class HDFCBrokerExecutor:
             headers=headers,
             timeout=8,
         )
-        payload = resp.json() if resp.text.strip() else {}
-        records = payload.get("data") if isinstance(payload.get("data"), list) else [payload.get("data") if isinstance(payload.get("data"), dict) else payload]
-        rec = next((r for r in records if isinstance(r, dict) and str(r.get("order_id") or r.get("orderId") or order_id) == str(order_id)), records[0] if records and isinstance(records[0], dict) else {})
+        resp.raise_for_status()
+        payload = resp.json()
+        records = payload.get("data", payload)
+        if isinstance(records, dict):
+            records = [records]
+        matches = [r for r in records if isinstance(r, dict)
+                   and str(r.get("order_id") or r.get("orderId") or "") == str(order_id)]
+        if len(matches) != 1:
+            raise ValueError("Missing or ambiguous order ID in InvestRight response")
+        rec = matches[0]
         status = str(rec.get("order_status") or rec.get("status") or "").upper()
-        filled_qty = int(float(rec.get("filled_quantity") or rec.get("filledQty") or rec.get("traded_qty") or 0))
+        raw_quantity = next((rec[k] for k in ("filled_quantity", "filledQty", "traded_qty")
+                             if k in rec and rec[k] is not None), None)
+        quantity = Decimal(str(raw_quantity))
+        if not quantity.is_finite() or quantity < 0 or quantity != int(quantity):
+            raise ValueError("Invalid fill quantity")
+        filled_qty = int(quantity)
         avg_px = next((float(rec[k]) for k in ("average_price", "avgPrice", "traded_price", "execution_price") if rec.get(k) not in (None, "", 0, "0", "0.0", "0.00") and float(rec[k]) > 0), 0.0)
         rej_reason = str(rec.get("rejection_reason") or rec.get("message") or status)
         return status, filled_qty, avg_px, rej_reason
 
-    def _verify_order_fill(self, order_id: str, expected_qty: int, fallback_price: float, wait_sec: float = 1.5, cancel_on_timeout: bool = False, max_wait_sec: float = 12.0) -> tuple[str, int, float, str]:
-        """Polls HDFC order book after placement. When cancel_on_timeout=True (entries), cancels resting unfilled limit orders after TTL to prevent ghost positions."""
+    def _verify_order_fill(self, order_id, expected_qty, fallback_price=None, wait_sec=1.5,
+                           cancel_on_timeout=False, max_wait_sec=12.0):
+        """Only explicit terminal status + exact quantity + actual price confirms a full fill."""
         if not order_id or order_id == "SUBMITTED":
-            return "UNKNOWN", expected_qty, fallback_price, "No order_id returned"
+            return "UNKNOWN", 0, 0.0, "Missing order ID"
         polls = max(1, int(max_wait_sec / max(wait_sec, 0.5))) if cancel_on_timeout else 1
-        status, filled_qty, avg_px, rej_reason = "", 0, 0.0, ""
+        qty, price = 0, 0.0
         try:
-            for _ in range(polls):
+            for index in range(polls + int(cancel_on_timeout)):
+                if index == polls:
+                    self._cancel_order(order_id)
                 time.sleep(wait_sec)
-                status, filled_qty, avg_px, rej_reason = self._poll_order_once(order_id)
-                if any(k in status for k in ("REJECT", "CANCEL")) and filled_qty == 0:
-                    return "REJECTED", 0, 0.0, rej_reason
-                if any(k in status for k in ("COMPLETE", "EXECUT", "TRADED", "FILLED")) or filled_qty >= expected_qty:
-                    return "FILLED", (filled_qty if filled_qty > 0 else expected_qty), (avg_px if avg_px > 0 else fallback_price), status
-                if not cancel_on_timeout:
-                    return "PENDING", (filled_qty if filled_qty > 0 else expected_qty), (avg_px if avg_px > 0 else fallback_price), status or "PENDING"
+                status, qty, price, note = self._poll_order_once(order_id)
+                status = status.strip().upper()
+                terminal = status in {"CANCELLED", "CANCELED", "REJECTED"}
+                if terminal and qty == 0:
+                    return "REJECTED", 0, 0.0, note
+                if status in {"COMPLETE", "COMPLETED", "EXECUTED", "TRADED", "FILLED"}:
+                    if qty == expected_qty and price > 0 and math.isfinite(price):
+                        return "FILLED", qty, price, status
+                    break
+                if terminal or status not in {"OPEN", "PENDING", "PARTIAL", "PARTIALLY FILLED", "PARTIALLY_FILLED"}:
+                    break
+            return "UNRESOLVED", qty, price, status
+        except Exception as exc:
+            return "UNKNOWN", qty, price, type(exc).__name__
 
-            # Entry TTL expired while still OPEN/PENDING: cancel resting order & reconcile final fills
-            c_ok, c_msg = self._cancel_order(order_id)
-            time.sleep(0.8)
-            f_status, f_qty, f_px, f_rej = self._poll_order_once(order_id)
-            if f_qty > 0:
-                return "FILLED", f_qty, (f_px if f_px > 0 else fallback_price), f"PARTIAL_AFTER_TTL({f_qty}/{expected_qty})"
-            if c_ok or any(k in f_status for k in ("CANCEL", "REJECT")):
-                return "REJECTED", 0, 0.0, f"TTL_EXPIRED_CANCELLED ({f_status or c_msg})"
-            print(f"\n[!!] CRITICAL: Order {order_id} still OPEN after cancel fail ({c_msg}) — verify in InvestRight app!\n")
-            return "REJECTED", 0, 0.0, f"TTL_CANCEL_UNCONFIRMED ({c_msg})"
-        except Exception as e:
-            return "UNKNOWN", expected_qty, fallback_price, f"Verify check skipped: {e}"
+    def _require_review(self, symbol, note):
+        self.halted_for_day = True
+        self.reconciliation = self.reconciliation or {}
+        self.reconciliation.update(symbol=symbol, issue=note)
+        self._save_daily_state()
+        print(f"[!] {symbol} requires manual verification in InvestRight. Order routing halted.")
 
     def is_cushioned_weak_breadth(self, breadth_ratio: float, breadth_tot: int = 1) -> bool:
         if not self.weak_breadth_exc_enabled or breadth_tot <= 0:
@@ -531,7 +573,9 @@ class HDFCBrokerExecutor:
         product_type = "INTRADAY" if is_short else "DELIVERY"
         slip_mult = (1.0 - ENTRY_SLIPPAGE_PCT) if is_short else (1.0 + ENTRY_SLIPPAGE_PCT)
         limit_price = round_to_tick(ltp * slip_mult, meta["tick_paise"])
-        quantity = int(eff_slot_amount // limit_price)
+        if is_short or not math.isfinite(limit_price) or limit_price <= 0:
+            return None
+        quantity = int(min(eff_slot_amount, float(MAX_ENTRY_NOTIONAL)) // limit_price)
         if quantity < 1:
             return None
 
@@ -543,15 +587,19 @@ class HDFCBrokerExecutor:
         if ok:
             fill_state, actual_qty, actual_px, fill_note = self._verify_order_fill(info, quantity, ltp, wait_sec=1.5, cancel_on_timeout=True, max_wait_sec=12.0)
             self._log_exec_audit(symbol, entry_side, ltp, limit_price, actual_px, quantity, actual_qty, fill_state, fill_note, pos_sl_pct)
-            if fill_state == "REJECTED" or actual_qty < 1:
+            if fill_state == "REJECTED":
+                self.reconciliation = None
+                self._save_daily_state()
                 print(f"\n[-] {entry_side} OrderID {info} NOT FILLED / CANCELLED ({fill_note}) — slot kept free.\n")
                 return None
 
+            if fill_state != "FILLED" or actual_qty != quantity:
+                self._require_review(symbol, fill_state)
+                return None
             self.trades_today += 1
             if is_short:
                 self.short_trades_today += 1
             self.traded_syms_today.add(symbol)
-            self._save_daily_state()
             self.open_positions[symbol] = {
                 "entry_price": actual_px,
                 "peak_price": max(actual_px, ltp),
@@ -570,19 +618,20 @@ class HDFCBrokerExecutor:
                 "is_short": is_short,
                 "is_exc": is_exc_eff,
             }
-            warn_str = f" [WARN: {fill_note}]" if fill_state == "PENDING" else ""
+            self.reconciliation = None
+            self._save_daily_state()
             lbl_side = "LIVE SHORT" if is_short else "LIVE BUY"
             print(
                 f"\n[{lbl_side} #{self.trades_today}/{self.max_trades_per_day}] >> {symbol} ({meta['security_id']}) | Qty: {actual_qty} "
-                f"| Fill: ₹{actual_px:.2f} (Limit ₹{limit_price:.2f}) | SL: {pos_sl_pct:.2f}% | OrderID: {info} ({fill_state}){warn_str}\n"
+                f"| Fill: ₹{actual_px:.2f} (Limit ₹{limit_price:.2f}) | SL: {pos_sl_pct:.2f}% | OrderID: {info} ({fill_state})\n"
             )
             return self.open_positions[symbol]
         else:
-            print(f"\n[-] {entry_side} Rejected for {symbol} ({meta['security_id']}): {info}\n")
+            self._require_review(symbol, "Unconfirmed entry submission")
 
     def _exit_position(self, symbol: str, current_price: float, reason: str):
         pos = self.open_positions.get(symbol)
-        if not pos or pos.get("closing"):
+        if self.reconciliation or not pos or pos.get("closing"):
             return
         pos["closing"] = True
         is_short = bool(pos.get("is_short", False))
@@ -614,11 +663,14 @@ class HDFCBrokerExecutor:
 
         ok, info = self._send_order(pos["security_id"], exit_side, pos["quantity"], limit_price, product=product_type)
         if ok:
-            fill_state, _, actual_exit_px, fill_note = self._verify_order_fill(info, pos["quantity"], current_price, wait_sec=1.0)
-            if fill_state == "REJECTED":
-                pos["closing"] = False
-                print(f"\n[-] {exit_side} OrderID {info} REJECTED/CANCELLED ({fill_note}) — keeping {symbol} tracked for retry!\n")
+            fill_state, filled_qty, actual_exit_px, fill_note = self._verify_order_fill(info, pos["quantity"], current_price, wait_sec=1.0)
+            if fill_state != "FILLED" or filled_qty != pos["quantity"]:
+                # Keep the original position frozen until actual residual holdings are reconciled.
+                pos["reported_exit_qty"] = filled_qty
+                pos["exit_order_id"] = info
+                self._require_review(symbol, fill_state)
                 return
+            self.reconciliation = None
             if actual_exit_px > 0:
                 pnl = ((pos["entry_price"] - actual_exit_px) if is_short else (actual_exit_px - pos["entry_price"])) * pos["quantity"]
                 ret_pct = (((pos["entry_price"] - actual_exit_px) if is_short else (actual_exit_px - pos["entry_price"])) / pos["entry_price"]) * 100.0
@@ -658,8 +710,7 @@ class HDFCBrokerExecutor:
                 f"| Day Realized: ₹{self.realized_pnl_today:+,.2f} | OrderID: {info} ({fill_state}){halt_msg}\n"
             )
         else:
-            pos["closing"] = False
-            print(f"\n[-] {exit_side} Rejected for {symbol} ({reason}): {info}\n")
+            self._require_review(symbol, "Unconfirmed exit submission")
 
     def update_price(self, symbol: str, current_price: float, timestamp: str, is_bar_close: bool = True):
         pos = self.open_positions.get(symbol)

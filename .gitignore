@@ -19,3 +19,11 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+
+# Local execution state and interrupted atomic writes
+live_equity_state.json
+paper_state.json
+live_daily_state.tmp
+live_equity_state.tmp
+paper_state.tmp
+paper_trades_legacy_*.csv
