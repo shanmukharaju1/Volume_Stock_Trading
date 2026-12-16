@@ -7,7 +7,8 @@ from collections import defaultdict, deque
 from datetime import time as dtime
 
 from config import BASE_DIR
-from engine import SpikeAlert
+from engine import SpikeAlert, breakout_scale
+from paper_trader import first_top_budget
 from rising_leaders import rising_signal
 from historical_loader import report_coverage, load_hdfc_backtest_data
 from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
@@ -190,6 +191,7 @@ def _get_bt_catalyst_engine(universe_syms) -> CatalystEngine:
 
 def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool = True, symbol_filter: str | None = None, day_equity: float = BASE_CAPITAL, *, replay=None):
     t0 = time.time()
+    current_strategy = replay is None or replay.rule == "confirmed"
     active_eq = float(day_equity) if COMPOUND_EQUITY else BASE_CAPITAL
     slot_cap = round(active_eq * DEPLOYABLE_CAPITAL_PCT, 2)
     day_loss_cap = round(active_eq * (DAILY_LOSS_PCT / 100.0), 2)
@@ -592,6 +594,8 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                             direction="TOP GAINER SURGE",
                             is_range_breakout=True,
                         )
+                        if current_strategy:
+                            synthetic_top.confirmation_scale = breakout_scale(ts, close_p, atr_pct, nxt_bar)
                         atr_by_sym_ts[(sym, e_ts)] = atr_pct
                         top_sig_ts_by_sym_ts[(sym, e_ts)] = ts
                         alerts_by_minute[e_ts].append((sc_t, synthetic_top))
@@ -661,6 +665,8 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     direction="GRADUAL CLIMBER",
                     is_range_breakout=True,
                 )
+                if current_strategy and CONFIRM_1BAR:
+                    synthetic.confirmation_scale = breakout_scale(ts, close_p, atr_pct, nxt_bar)
                 atr_by_sym_ts[(sym, entry_ts)] = atr_pct
                 alerts_by_minute[entry_ts].append((score, synthetic))
                 all_day_alerts.append((score, synthetic))
@@ -837,7 +843,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
         pnl_val = ((buy_px - exit_px) if is_short else (exit_px - buy_px)) * qty_shares
         return exit_ts, exit_px, peak_px, pnl_val, reason
 
-    test_rising = getattr(replay, "rule", "") == "rising"
+    test_rising = current_strategy or replay.rule == "rising"
     first_top = {}
     rank_at_ts = {}
     for l_ts, l_items in leaderboard_snaps.items():
@@ -890,6 +896,8 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             and (WEAK_BREADTH_EXC_MIN_BREADTH <= b_ratio_cur < MIN_MARKET_BREADTH_PCT)
         )
         for rank_idx, (score, a) in enumerate(batch[:10], 1):
+            if not a.confirmation_scale:
+                continue
             is_exc_trade = False
             tag = "[GAP]" if a.direction == "OPENING GAP SURGE" else ("[WASH]" if a.direction == "PM WASHOUT RECLAIM" else ("[SHORT]" if a.direction == "ORL BREAKDOWN SHORT" else ("[TOP]" if a.direction == "TOP GAINER SURGE" else ("[TOP_L]" if a.direction == "TOP LOSER SHORT" else ("[VREV]" if a.direction == "VREV THRUST LONG" else ("[STAIR]" if a.direction == "STAIRCASE RS BREAKOUT" else "[VOL]"))))))
             action = ""
@@ -978,6 +986,10 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 else:
                     rem_room = max((day_loss_cap + realized_pnl_today) - (active_eq * 0.0006), 0.0)
                     eff_slot = min(base_slot, rem_room / (sl_est / 100.0)) if sl_est > 0 else base_slot
+                if current_strategy:
+                    eff_slot *= a.confirmation_scale
+                    if replay is None:
+                        eff_slot = first_top_budget(eff_slot, a.direction, len(bought_trades))
                 buy_ts, buy_price = ts, a.current_price
                 if replay is not None:
                     trade = replay.simulate(a, ts, eff_slot, atr_val, day_loss_cap + realized_pnl_today,

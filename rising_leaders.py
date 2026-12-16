@@ -1,4 +1,4 @@
-"""Completed-minute leaderboard for the optional first-trade paper study."""
+"""Completed-minute leaderboard for the first-trade paper strategy."""
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import NamedTuple

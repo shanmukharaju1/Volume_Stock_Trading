@@ -16,7 +16,7 @@ from datetime import time as dtime
 import websockets
 
 from config import BASE_DIR, API_KEY, get_access_token, now_ist
-from engine import VolumeSpikeDetector, SpikeAlert
+from engine import VolumeSpikeDetector, SpikeAlert, breakout_scale
 from paper_trader import PaperTrader, CSV_HEADER, DEFAULT_STATE_FILE, first_top_budget
 from historical_loader import preload_intraday_history, append_live_bars, flush_hdfc_cache
 from candles import CandleBuilder
@@ -142,8 +142,7 @@ MIN_PREOPEN_TURNOVER_INR = 2500000.0
 
 
 RECORD_ONLY = sys.argv[1:] == ["--record-only"]
-RISING = sys.argv[1:] == ["--paper", "--rising"]
-PAPER_SESSION = RISING or sys.argv[1:] in (["--paper"], ["--check"])
+PAPER_SESSION = not RECORD_ONLY
 trader = None
 
 if PAPER_SESSION:
@@ -266,7 +265,7 @@ class TrialCosts:
 
 class SessionTrader(PaperTrader):
     def _entry_budget(self, alert, slot):
-        return first_top_budget(slot, alert.direction, self.trades_today)
+        return first_top_budget(slot, alert.direction, self.trades_today) * alert.confirmation_scale
 
     def evaluate_entry(self, alert, fill_price=None, fill_time=None, is_exc=False):
         if (getattr(alert, "is_short_orl", False) or getattr(alert, "is_top_loser", False)
@@ -278,6 +277,8 @@ class SessionTrader(PaperTrader):
         result = super().evaluate_entry(alert, fill_price, fill_time, is_exc)
         if result:
             size_note = " | half-size first TOP" if self.trades_today == 1 and alert.direction == "TOP GAINER SURGE" else ""
+            if alert.confirmation_scale < 1:
+                size_note += " | wide confirmation, budget halved"
             print(f"[PAPER] {alert.symbol} {alert.direction} at {fill_time}{size_note}", flush=True)
         return result
 
@@ -529,7 +530,7 @@ async def stream_and_track():
         print("[!] No HDFC reference prices. Recording will continue. Entries require a previous close.")
     last_seen = {}
     seen_minutes = {}
-    leaderboard = ClosedLeaderboard(symbols_list) if RISING and PAPER_SESSION else None
+    leaderboard = ClosedLeaderboard(symbols_list) if PAPER_SESSION else None
 
     k5 = 2.0 / (5.0 + 1.0)
     k15 = 2.0 / (15.0 + 1.0)
@@ -759,6 +760,13 @@ async def stream_and_track():
                     px_ok = (0 < close_p <= pend["trigger_close"]) if is_sh_p else (close_p >= pend["trigger_close"])
                     if t_obj < pend_cutoff and px_ok and close_p <= MAX_ENTRY_PRICE:
                         cand = pend["alert"]
+                        if cand.direction in ("TOP GAINER SURGE", "GRADUAL CLIMBER"):
+                            cand.confirmation_scale = breakout_scale(
+                                cand.timestamp, pend["trigger_close"], pend["atr_pct"], bar
+                            )
+                            if not cand.confirmation_scale:
+                                print(f"[SKIP] {symbol} {bar['timestamp']} failed breakout confirmation")
+                                continue
                         cand.current_price = close_p
                         cand.timestamp = bar["timestamp"]
                         cand.price_change_pct = ((close_p - prev_close) / prev_close) * 100.0
@@ -1304,7 +1312,7 @@ async def stream_and_track():
                     al_a.is_exc = (not std_sec_ok) and cushioned_weak_brd
                 if not getattr(al_a, "ranked_at_sig", False):
                     # Ordinary TOP signals already passed the original snapshot check.
-                    # Only the optional first entry can use completed ranks 6 through 15.
+                    # Only the first entry can use completed ranks 6 through 15.
                     if leaderboard is None:
                         continue
                     al_a.rising = leaderboard.signal(al_a.symbol, al_a.trigger_stamp, al_a.timestamp,
@@ -1754,19 +1762,15 @@ def check():
 
 
 def main():
-    global trader, SLOT_AMOUNT, MAX_DAILY_LOSS_INR
+    global trader
     if hasattr(sys.stdout,"reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8",errors="replace")
     if sys.argv[1:] == ["--check"]:
         check()
         return
     if sys.argv[1:] not in ([], ["--record-only"], ["--paper"], ["--paper", "--rising"]):
-        raise SystemExit("Usage: python -u stream_tracker.py [--check | --paper [--rising] | --record-only]")
-    if not PAPER_SESSION:
-        if not RECORD_ONLY:
-            trader = make_tracker()
-            SLOT_AMOUNT = trader.slot_amount
-            MAX_DAILY_LOSS_INR = trader.max_daily_loss_inr
+        raise SystemExit("Usage: python -u stream_tracker.py [--check | --paper | --record-only]")
+    if RECORD_ONLY:
         try:
             asyncio.run(stream_and_track())
         except KeyboardInterrupt:
@@ -1787,10 +1791,11 @@ def main():
         except sqlite3.OperationalError:
             raise SystemExit("This paper session is already running.") from None
         mode_path = directory / "paper_mode.txt"
-        mode = "rising" if RISING else "baseline"
+        mode = "rising-confirmed"
         previous_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "baseline"
         if (directory / "state.json").exists() and previous_mode != mode:
-            raise SystemExit(f"Existing paper trades used {previous_mode}. Resume that mode for today.")
+            print(f"[!] Restoring earlier {previous_mode} state and limits. Mark today as a mixed session.")
+            mode = "mixed"
         mode_path.write_text(mode, encoding="utf-8")
         trader = make_trader(directory)
         print(f"PAPER ONLY | {mode} | journal {trader.log_file} | no real orders",flush=True)

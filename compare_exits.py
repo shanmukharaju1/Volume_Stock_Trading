@@ -12,7 +12,8 @@ from paper_trader import first_top_budget
 OPEN = datetime(2000, 1, 1, 9, 15)
 CLOCK = [(OPEN + timedelta(minutes=i)).strftime("%H:%M:00") for i in range(375)]
 INDEX = {t: i for i, t in enumerate(CLOCK)}
-RULES = ("dynamic", "half_first_top", "top5m", "all5m")
+RULES = ("rising", "confirmed")
+EXIT_STUDY = ("dynamic", "half_first_top", "top5m", "all5m")
 
 
 def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
@@ -91,7 +92,7 @@ class Replay:
         if not 0 < bar["open"] <= ranked.MAX_ENTRY_PRICE:
             return None
         entry = bar["open"] * (1 + self.slip)
-        if self.rule in ("half_first_top", "rising"):
+        if self.rule in ("half_first_top", "rising", "confirmed"):
             slot = first_top_budget(slot, alert.direction, prior_entries)
         qty = int(slot // entry)
         if qty < 1:
@@ -105,7 +106,20 @@ class Replay:
         return bar["timestamp"], entry, qty, bars[end]["timestamp"], price, peak, reason
 
 
-def compare_day(previous, current, date, complete_only=False, *, rules=RULES):
+def early_stop_stats(trades):
+    """Count stop losses on the entry bar or four following minute bars."""
+    stops = []
+    for trade in trades:
+        if trade["reason"] != "SL":
+            continue
+        elapsed = datetime.fromisoformat(trade["exit_ts"]) - datetime.fromisoformat(trade["buy_ts"])
+        if timedelta(0) <= elapsed < timedelta(minutes=5):
+            fee = trade["buy_price"] * trade["qty"] * ranked.HDFC_ALL_IN_COST_RATE
+            stops.append(trade["pnl"] - fee)
+    return len(stops), round(sum(stops), 2)
+
+
+def compare_day(previous, current, date, complete_only=False, *, rules=RULES, audit=None):
     history, rows = {}, {}
     for symbol, today in current.items():
         prior = previous.get(symbol, [])
@@ -118,6 +132,7 @@ def compare_day(previous, current, date, complete_only=False, *, rules=RULES):
     if not history:
         return {}, "No symbols with a usable prior close"
     scores = {}
+    details = {}
     for bps in (5, 10):
         for rule in rules:
             replay = Replay(rows, rule, bps)
@@ -125,15 +140,24 @@ def compare_day(previous, current, date, complete_only=False, *, rules=RULES):
             if replay.problem:
                 return {}, replay.problem
             scores[f"{rule}_{bps}bps"] = round(result["pnl"] - result["fees"], 2)
+            if audit is not None and bps == 5:
+                details[rule + "_trades"] = len(result["trades"])
+                stops, net = early_stop_stats(result["trades"])
+                details[rule + "_early_stops"] = stops
+                details[rule + "_early_stop_net"] = net
+    if audit is not None:
+        audit.update(details)
     return scores, ""
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--complete-only", action="store_true", help="Retrospective full-day universe diagnostic")
-    parser.add_argument("--rising", action="store_true", help="Compare half-first-TOP with early rising leaders")
+    study = parser.add_mutually_exclusive_group()
+    study.add_argument("--rising", action="store_true", help="Historical comparison of the original rising rule")
+    study.add_argument("--exits", action="store_true", help="Historical comparison of alternative exits")
     args = parser.parse_args()
-    rules = ("half_first_top", "rising") if args.rising else RULES
+    rules = ("half_first_top", "rising") if args.rising else EXIT_STUDY if args.exits else RULES
     if ranked.ENABLE_SHORT_ORL or ranked.ENABLE_TOP_LOSER or ranked.ENABLE_VREV_THRUST:
         raise SystemExit("Comparison supports the default long-only strategy.")
     archive = load_hdfc_backtest_data()
@@ -149,18 +173,21 @@ def main():
     if len(dates) < 2:
         raise SystemExit("Record at least two sessions first.")
     prefix = "complete_" if args.complete_only else ""
-    output = Path(__file__).parent / "logs" / (prefix + ("rising.csv" if args.rising else "exits.csv"))
+    name = "rising.csv" if args.rising else "exits.csv" if args.exits else "confirmation.csv"
+    output = Path(__file__).parent / "logs" / (prefix + name)
     output.parent.mkdir(exist_ok=True)
     totals = defaultdict(float)
     count = 0
     with output.open("w", newline="", encoding="utf-8") as file:
         labels = [f"{r}_{b}bps" for b in (5, 10) for r in rules]
-        writer = csv.DictWriter(file, fieldnames=["date", "prior_session", "excluded"] + labels)
+        audit_labels = [r + suffix for r in rules for suffix in ("_trades", "_early_stops", "_early_stop_net")]
+        writer = csv.DictWriter(file, fieldnames=["date", "prior_session", "excluded"] + labels + audit_labels)
         writer.writeheader()
         for prior, date in zip(dates, dates[1:]):
-            scores, issue = compare_day(days[prior], days[date], date, args.complete_only, rules=rules)
+            audit = {}
+            scores, issue = compare_day(days[prior], days[date], date, args.complete_only, rules=rules, audit=audit)
             print(date, issue or scores, flush=True)
-            writer.writerow(dict(date=date, prior_session=prior, excluded=issue, **scores))
+            writer.writerow(dict(date=date, prior_session=prior, excluded=issue, **scores, **audit))
             if not issue:
                 count += 1
                 for label, value in scores.items():

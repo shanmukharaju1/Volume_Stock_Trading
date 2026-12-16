@@ -19,15 +19,19 @@ at a time in the existing virtual environment. No separate file download is need
 Each date starts with INR 100,000 of simulated capital, one long position,
 up to INR 99,500 per slot, at most three entries and a two-stop halt.
 If the first filled trade of the day is a TOP GAINER SURGE, the paper
-strategy halves that trade's budget to INR 49,750 before rounding down
-to whole shares. Unfilled signals do not count as trades. All other entries
-use the usual sizing and remaining risk checks. A restart restores the count.
+strategy caps that trade's budget at INR 49,750. Apply the confirmation
+rule below before rounding down to whole shares. Remaining risk can
+further limit size. Unfilled signals do not count as trades. A restart
+restores the count.
 The INR 2,000 gross loss trigger can be exceeded by costs and price jumps.
 The trial uses dynamic exits, a 0.1542% cost allowance on buy value and
 0.05% slippage per side. Short, catalyst and staircase trades are off.
-Running without arguments retains the original paper strategy settings.
+Running without arguments and using `--paper` both start the same paper
+strategy. Older commands with `--paper --rising` still work. Upgrading
+mid-session preserves the day's state and limits and marks a restored
+older session as mixed. Exclude mixed days from forward comparisons.
 
-The new mode waits two seconds into the next minute. It requires a price
+The tracker waits two seconds into the next minute. It requires a price
 received in the last minute and a reference close for at least 80% of
 the mapped universe. Candidate symbols need continuous observed minutes
 from 09:15 and a quote from the new minute no more than five seconds old.
@@ -37,11 +41,46 @@ EOD_1530_FALLBACK price as unreliable. Same-day restart restores paper
 positions and limits from state.json. Missed prices cannot be recovered.
 The session ends at 15:30 and never starts another day automatically.
 
-## Optional early entries on weak days
+## Breakout confirmation and sizing
 
-Start with `python -u stream_tracker.py --paper --rising` after authentication.
-Use a single tracker for the day. The ordinary `--paper` command still runs
-the baseline. Once a trade is recorded, resume the same mode after a restart.
+Rising entries and these checks run automatically. For TOP and GRADUAL
+CLIMBER (VOL), the very next one-minute candle must close above its own
+open and at or above the breakout close. Skip a missing confirmation.
+If its high minus low exceeds twice the 14-bar average true range at the
+breakout, halve the remaining trade budget. For example, the first TOP
+can then use at most INR 24,875. GAP and WASH entries and exits are unchanged.
+
+After at least two consecutive recorded sessions run `python compare_exits.py`.
+It reads the local InvestRight archive and writes `logs/confirmation.csv`.
+Compare `rising` (previous rules) with `confirmed` (current rules) at 5 and
+10 basis points of slippage per side. Trade counts, early stop counts and
+their combined net INR use 5 bps. Early stops include stop-loss exits in
+the entry minute and the next four minutes. Review excluded dates separately.
+
+### Exploratory comparison on 16 December 2026
+
+The replay used the same 28 paired sessions from 2 November through
+16 December as the first TOP experiment below. Nine came from the legacy
+archive and 19 from Yahoo research data. All amounts are simulated INR
+after costs using fixed INR 100,000 capital. Figures use 5 bps per side
+unless specified.
+
+| Metric | Previous rising rules | Current paper rules |
+|---|---:|---:|
+| Net | 27,405 | 30,886 |
+| Net at 10 bps per side | 23,742 | 27,377 |
+| Profitable days | 18/28 | 18/28 |
+| Trades | 51 | 48 |
+| Early stops | 15 | 14 |
+| Net on early stops | −12,801 | −10,345 |
+| Maximum drawdown at daily closes | 3,871 | 4,117 |
+
+Early stops still affected about 29% of trades. Losses on those trades
+fell, while drawdown increased. We selected these rules after testing
+several alternatives on the same dates. Evaluate them on fresh paper
+sessions before drawing conclusions about future performance.
+
+## Early entries on weak days
 
 The additional rule applies to the **first trade only**. The bot ranks
 positive day gains among stocks with at least INR 1 crore of observed
@@ -58,13 +97,14 @@ The earlier candidate must also meet all of these conditions.
   requires coverage of at least 80% of the mapped universe at all three
   snapshots. Existing quote and risk checks still apply.
 
-The earlier TOP entry shares the single slot, INR 49,750 first TOP budget
+The earlier TOP entry shares the single slot, INR 49,750 first TOP cap
 and dynamic exits. It can displace a later opportunity. The normal top-five
 route remains available. For an early fill, look for [RISING] in the console
 and `logs/paper_YYYY-MM-DD/rising_entries.csv` alongside the normal journal.
 This extra file is created on the first early fill.
 
-Run `python compare_exits.py --rising` after recording consecutive sessions.
+Use `python compare_exits.py --rising` to replay the earlier study without
+the new confirmation checks.
 The paired daily totals in `logs/rising.csv` compare half_first_top against
 rising at 5 and 10 basis points of slippage per side. Dates with uncertain
 fills in either variant are excluded from both. The replay uses minute
@@ -103,18 +143,19 @@ to judge whether the improvement persists.
 
 ## Compare sizing and exits offline
 
-After recording consecutive sessions, run `python compare_exits.py`.
+For the earlier sizing and exit study run `python compare_exits.py --exits`.
 This reads only the local InvestRight archive and writes `logs/exits.csv`.
 Review prior_session for missing dates and excluded for incomplete trades.
 An entire missing session cannot be inferred from this archive. Rankings
 depend on available symbols. The tool requires the previous 30 closing
 minutes, uses next-minute entries and compares dynamic exits against two
 five-minute weakness exits at two slippage assumptions. Compare the
-`dynamic` columns (original sizing) with `half_first_top` (current paper
-sizing). They use the same exit rules. The optional
+`dynamic` columns (original sizing) with `half_first_top` (first TOP
+sizing only). They use the same exit rules. The optional
 `--complete-only` changes the universe with hindsight and writes
-`logs/complete_exits.csv`. The standard backtest command retains its
-original execution assumptions.
+`logs/complete_exits.csv`. The standard ranked backtest uses the new entry
+rules but retains its original fill assumptions. Use the paired comparison
+for next-minute fills.
 
 See [the December simulation](research/exit_comparison_20261216.txt) for
 the historical Yahoo test. Raw Yahoo data stays outside the application.

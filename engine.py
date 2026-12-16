@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from math import isfinite
 from statistics import median
 from typing import Optional, Dict, List
 
@@ -21,6 +23,19 @@ class SpikeAlert:
     atr_pct: float = 0.0
     is_early_gap: bool = False
     early_sl_pct: float = 0.55
+    confirmation_scale: float = 1.0
+
+
+def breakout_scale(trigger_time: str, trigger_close: float, atr_pct: float, bar: dict) -> float:
+    """Budget fraction for TOP and VOL. Use the ATR known at the trigger close."""
+    if datetime.fromisoformat(bar["timestamp"]) != datetime.fromisoformat(trigger_time) + timedelta(minutes=1):
+        return 0.0
+    op, high, low, close = (float(bar[k]) for k in ("open", "high", "low", "close"))
+    if not all(isfinite(v) and v > 0 for v in (op, high, low, close, trigger_close, atr_pct)):
+        return 0.0
+    if not low <= op < close <= high or close < trigger_close:
+        return 0.0
+    return 0.5 if high - low > 2 * atr_pct * trigger_close / 100 else 1.0
 
 
 def classify_candle_volume(open_p: float, high_p: float, low_p: float, close_p: float, volume: int):

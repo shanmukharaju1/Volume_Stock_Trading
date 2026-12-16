@@ -107,6 +107,15 @@ class PaperTests(unittest.TestCase):
         return stream.trader.log_file.read_text(encoding="utf-8")
 
     def test_rising_entry_from_stream(self):
+        self.run_rising_stream()
+
+    def test_block_red_confirmation_despite_higher_close(self):
+        self.run_rising_stream(red=True)
+
+    def test_wide_confirmation_budget(self):
+        self.run_rising_stream(wide=True)
+
+    def run_rising_stream(self, red=False, wide=False):
         # Eleven gainers ahead of DEMO at 09:31. Only five ahead after its breakout.
         symbols = {f"S{i}": str(i) for i in range(40)}
         symbols["DEMO"] = symbols.pop("S0")
@@ -120,7 +129,12 @@ class PaperTests(unittest.TestCase):
             i = int(raw)
             price = 100 + 0.08 * i if i <= 20 else 103.3 + (i - 21) * 0.1
             volume = 120000 + 12000 * i + (80000 if i >= 21 else 0)
-            yield "0", price - 0.05, volume - 100
+            if i == 22 and red:
+                yield "0", price + 0.05, volume - 100
+            elif i == 22 and wide:
+                yield "0", price - 1.0, volume - 100
+            else:
+                yield "0", price - 0.05, volume - 100
             yield "0", price, volume
             for j in range(1, 40):
                 yield str(j), 105 if j <= 5 else 102.5 if j <= 11 else 99, 120000 + 12000 * i
@@ -147,11 +161,17 @@ class PaperTests(unittest.TestCase):
                 return str(sock.index).encode()
 
         stream.trader = stream.make_trader(self.root)
-        with patch.multiple(stream, RISING=True, preload_intraday_history=warm,
+        with patch.multiple(stream, preload_intraday_history=warm,
                             load_token_map=lambda: (symbols, tokens), decode_hdfc_binary_ticks=ticks), \
                 patch.object(stream.websockets, "connect", return_value=Feed()):
             asyncio.run(asyncio.wait_for(stream.stream_and_track(), 6))
+        if red:
+            self.assertEqual(stream.trader.trades_today, 0)
+            self.assertFalse((self.root / "rising_entries.csv").exists())
+            return
         self.assertEqual(stream.trader.trades_today, 1)
+        trade = stream.trader.closed_trades[0]
+        self.assertEqual(trade["qty"], int((24875 if wide else 49750) // trade["entry_price"]))
         record = (self.root / "rising_entries.csv").read_text(encoding="utf-8")
         self.assertIn("DEMO,2026-12-17 09:36:00,2026-12-17 09:37:00,2026-12-17 09:38:02,12,6,6,0.3", record)
 
@@ -168,6 +188,31 @@ class PaperTests(unittest.TestCase):
     def test_stale_gap_quote(self):
         self.simulate([(9, 15, 103, 200000), (9, 17, 0, 0)])
         self.assertEqual(stream.trader.trades_today, 0)
+
+
+class ConfirmationTests(unittest.TestCase):
+    def test_paper_default(self):
+        import importlib.util
+        for args in ([], ["--paper"], ["--paper", "--rising"]):
+            spec = importlib.util.spec_from_file_location("tracker_trial", stream.__file__)
+            module = importlib.util.module_from_spec(spec)
+            with patch.object(sys, "argv", ["stream_tracker.py", *args]):
+                spec.loader.exec_module(module)
+            self.assertTrue(module.PAPER_SESSION)
+            self.assertFalse(module.RECORD_ONLY)
+            self.assertFalse(module.LIVE_MODE)
+
+    def test_breakout_boundaries(self):
+        bar = dict(open=99.5, close=100, low=99, high=101, timestamp="2026-12-17 10:01:00")
+        def scale(**changes):
+            return stream.breakout_scale("2026-12-17 10:00:00", 100, 1, {**bar, **changes})
+        self.assertEqual(scale(), 1)
+        self.assertEqual(scale(high=101.01), 0.5)
+        self.assertEqual(scale(open=100), 0)
+        self.assertEqual(scale(open=100.01), 0)
+        self.assertEqual(scale(close=99.95), 0)
+        self.assertEqual(scale(low=float("nan")), 0)
+        self.assertEqual(scale(timestamp="2026-12-17 10:02:00"), 0)
 
 
 class RankTests(unittest.TestCase):
@@ -228,6 +273,13 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(regular[3:], reduced[3:])
         self.assertEqual(regular, simulate("half_first_top", 1))
         self.assertEqual(reduced, simulate("rising", 0))
+
+    def test_first_five_bars_only(self):
+        trades = [dict(reason=reason, buy_ts="2026-12-17 09:59:00", exit_ts="2026-12-17 " + stamp,
+                       buy_price=100, qty=10, pnl=-10)
+                  for stamp, reason in [("09:59:00", "SL"), ("10:03:00", "SL"),
+                                        ("10:04:00", "SL"), ("10:00:00", "EOD")]]
+        self.assertEqual(replay.early_stop_stats(trades), (2, -23.08))
 
     def test_stop_gaps_and_missing_data(self):
         bars = [dict(open=96, high=97, low=95, close=96, volume=10)]
