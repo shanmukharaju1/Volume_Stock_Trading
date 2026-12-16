@@ -15,6 +15,7 @@ import compare_exits as replay
 import historical_loader as history
 import paper_trader
 import stream_tracker as stream
+from rising_leaders import ClosedLeaderboard, rising_signal
 
 
 class PaperTests(unittest.TestCase):
@@ -105,6 +106,55 @@ class PaperTests(unittest.TestCase):
         self.assertFalse(stream.trader.open_positions)
         return stream.trader.log_file.read_text(encoding="utf-8")
 
+    def test_rising_entry_from_stream(self):
+        # Eleven gainers ahead of DEMO at 09:31. Only five ahead after its breakout.
+        symbols = {f"S{i}": str(i) for i in range(40)}
+        symbols["DEMO"] = symbols.pop("S0")
+        tokens = {v: k for k, v in symbols.items()}
+
+        def warm(names, previous_closes):
+            previous_closes.update(dict.fromkeys(names, 100))
+            return {}
+
+        def ticks(raw):
+            i = int(raw)
+            price = 100 + 0.08 * i if i <= 20 else 103.3 + (i - 21) * 0.1
+            volume = 120000 + 12000 * i + (80000 if i >= 21 else 0)
+            yield "0", price - 0.05, volume - 100
+            yield "0", price, volume
+            for j in range(1, 40):
+                yield str(j), 105 if j <= 5 else 102.5 if j <= 11 else 99, 120000 + 12000 * i
+
+        class Feed:
+            index = -1
+
+            async def __aenter__(sock):
+                return sock
+
+            async def __aexit__(sock, *args):
+                pass
+
+            async def send(sock, msg):
+                self.assertIn("subscribe", json.loads(msg))
+
+            async def recv(sock):
+                sock.index += 1
+                await asyncio.sleep(.35 if sock.index >= 24 else .005)
+                if sock.index >= 24:
+                    self.now = self.now.replace(hour=15, minute=30)
+                    return "{}"
+                self.now = self.now.replace(hour=9, minute=15 + sock.index, second=2)
+                return str(sock.index).encode()
+
+        stream.trader = stream.make_trader(self.root)
+        with patch.multiple(stream, RISING=True, preload_intraday_history=warm,
+                            load_token_map=lambda: (symbols, tokens), decode_hdfc_binary_ticks=ticks), \
+                patch.object(stream.websockets, "connect", return_value=Feed()):
+            asyncio.run(asyncio.wait_for(stream.stream_and_track(), 6))
+        self.assertEqual(stream.trader.trades_today, 1)
+        record = (self.root / "rising_entries.csv").read_text(encoding="utf-8")
+        self.assertIn("DEMO,2026-12-17 09:36:00,2026-12-17 09:37:00,2026-12-17 09:38:02,12,6,6,0.3", record)
+
     def test_gap_and_close(self):
         log = self.simulate([(9, 15, 103, 200000), (9, 16, 103.5, 202000), (9, 17, 105.5, 203000), (15, 28, 105.6, 209000), (15, 29, 105.7, 210000)])
         self.assertIn("EOD_1529_EXIT", log)
@@ -118,6 +168,48 @@ class PaperTests(unittest.TestCase):
     def test_stale_gap_quote(self):
         self.simulate([(9, 15, 103, 200000), (9, 17, 0, 0)])
         self.assertEqual(stream.trader.trades_today, 0)
+
+
+class RankTests(unittest.TestCase):
+    def setUp(self):
+        self.a = "2026-12-17 09:31:00"
+        self.b = "2026-12-17 09:36:00"
+        self.c = "2026-12-17 09:37:00"
+        self.ranks = {self.a: {"A": 14}, self.b: {"A": 9}, self.c: {"A": 8}}
+
+    def signal(self, breadth=.35, entries=0, first=None, confirmation=None):
+        return rising_signal("A", self.b, confirmation or self.c, self.ranks,
+                             first or {}, breadth, entries)
+
+    def test_only_first_trade_in_weak_breadth(self):
+        self.assertIsNotNone(self.signal(.20))
+        self.assertIsNone(self.signal(.199))
+        self.assertIsNone(self.signal(.50))
+        self.assertIsNone(self.signal(entries=1))
+
+    def test_no_future_rank_leakage(self):
+        self.assertEqual(self.signal(), self.signal(first={"A": "2026-12-17 09:38:00"}))
+        self.assertIsNone(self.signal(first={"A": self.a}))
+        self.assertIsNone(self.signal(first={"A": self.c}))
+
+    def test_needs_rank_jump_and_consecutive_confirmation(self):
+        self.assertIsNone(self.signal(confirmation="2026-12-17 09:38:00"))
+        for stamp, invalid in [(self.a, 13), (self.b, 5), (self.c, 16), (self.c, 5), (self.a, None)]:
+            with patch.dict(self.ranks[stamp], A=invalid):
+                self.assertIsNone(self.signal())
+
+    def test_freeze_and_coverage(self):
+        board = ClosedLeaderboard(["A", "B", "C", "D", "E"])
+        for name in ("A", "B", "C"):
+            board.add(self.a, name, 101, 100, 20_000_000)
+        board.finalize(self.a)
+        self.assertNotIn(self.a, board.ranks)
+        for name in ("E", "D", "C", "B", "A"):
+            board.add(self.b, name, 102, 100, 5_000_000 if name == "E" else 20_000_000)
+        board.finalize(self.b)
+        board.add(self.b, "E", 115, 100, 40_000_000)
+        board.finalize(self.c)
+        self.assertEqual(board.ranks[self.b], {"A": 1, "B": 2, "C": 3, "D": 4})
 
 
 class ReplayTests(unittest.TestCase):
@@ -135,6 +227,7 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(regular[2], int(99500 // regular[1]))
         self.assertEqual(regular[3:], reduced[3:])
         self.assertEqual(regular, simulate("half_first_top", 1))
+        self.assertEqual(reduced, simulate("rising", 0))
 
     def test_stop_gaps_and_missing_data(self):
         bars = [dict(open=96, high=97, low=95, close=96, volume=10)]

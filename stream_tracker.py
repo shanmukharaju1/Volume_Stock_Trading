@@ -20,6 +20,7 @@ from engine import VolumeSpikeDetector, SpikeAlert
 from paper_trader import PaperTrader, CSV_HEADER, DEFAULT_STATE_FILE, first_top_budget
 from historical_loader import preload_intraday_history, append_live_bars, flush_hdfc_cache
 from candles import CandleBuilder
+from rising_leaders import ClosedLeaderboard
 from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
 
 # --- EXECUTION ENGINE CONFIGURATION ---
@@ -141,7 +142,8 @@ MIN_PREOPEN_TURNOVER_INR = 2500000.0
 
 
 RECORD_ONLY = sys.argv[1:] == ["--record-only"]
-PAPER_SESSION = sys.argv[1:] in (["--paper"], ["--check"])
+RISING = sys.argv[1:] == ["--paper", "--rising"]
+PAPER_SESSION = RISING or sys.argv[1:] in (["--paper"], ["--check"])
 trader = None
 
 if PAPER_SESSION:
@@ -290,6 +292,20 @@ class SessionTrader(PaperTrader):
                 or self.trades_today != data["day_trades"].get(self.current_day,0)
                 or self.capital != data["capital"]):
             raise RuntimeError("Paper state could not be restored safely.")
+
+
+def record_rising_entry(directory, alert, position):
+    ranks = alert.rising
+    path = directory / "rising_entries.csv"
+    with path.open("a", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        if file.tell() == 0:
+            writer.writerow(["symbol", "trigger_ist", "confirmation_ist", "fill_ist", "rank_5m_before",
+                             "trigger_rank", "confirmation_rank", "green_fraction", "entry_price", "quantity"])
+        writer.writerow([alert.symbol, alert.trigger_stamp, alert.timestamp, position.entry_time,
+                         *ranks, position.entry_price, position.initial_quantity])
+    print(f"[RISING] {alert.symbol} ranks {ranks.previous} -> {ranks.trigger} -> {ranks.confirmation}"
+          f" | breadth {ranks.breadth:.1%}", flush=True)
 
 
 def make_trader(directory):
@@ -513,6 +529,7 @@ async def stream_and_track():
         print("[!] No HDFC reference prices. Recording will continue. Entries require a previous close.")
     last_seen = {}
     seen_minutes = {}
+    leaderboard = ClosedLeaderboard(symbols_list) if RISING and PAPER_SESSION else None
 
     k5 = 2.0 / (5.0 + 1.0)
     k15 = 2.0 / (15.0 + 1.0)
@@ -569,6 +586,8 @@ async def stream_and_track():
             vwap_pv_map[sym] = vwap_pv_map.get(sym, 0.0) + ((h_val + l_val + c_val) / 3.0) * b_vol
             vwap_vol_map[sym] = vwap_vol_map.get(sym, 0) + b_vol
             cum_turnover_map[sym] = cum_turnover_map.get(sym, 0.0) + (c_val * b_vol)
+            if leaderboard is not None:
+                leaderboard.add(b["timestamp"], sym, c_val, prev_close_map.get(sym, 0), cum_turnover_map[sym])
             ema5_map[sym] = c_val if sym not in ema5_map else (c_val * k5 + ema5_map[sym] * (1.0 - k5))
             ema15_map[sym] = c_val if sym not in ema15_map else (c_val * k15 + ema15_map[sym] * (1.0 - k15))
             ppc = prev_bar_close_map.get(sym, c_val)
@@ -767,6 +786,8 @@ async def stream_and_track():
             vwap_pv_map[symbol] = vwap_pv_map.get(symbol, 0.0) + ((high_p + low_p + close_p) / 3.0) * vol
             vwap_vol_map[symbol] = vwap_vol_map.get(symbol, 0) + vol
             cum_turnover_map[symbol] = cum_turnover_map.get(symbol, 0.0) + turnover
+            if leaderboard is not None:
+                leaderboard.add(bar["timestamp"], symbol, close_p, prev_close, cum_turnover_map[symbol])
             vwap = (vwap_pv_map[symbol] / vwap_vol_map[symbol]) if vwap_vol_map.get(symbol, 0) > 0 else close_p
 
             ema5 = close_p if symbol not in ema5_map else (close_p * k5 + ema5_map[symbol] * (1.0 - k5))
@@ -951,7 +972,8 @@ async def stream_and_track():
                     and rvol >= 2.0
                     and cturn_t >= TOP_GAINER_MIN_TURNOVER_INR
                     and (not USE_HTF5_FILTER or hs["bull"])
-                    and any(s_nm == symbol for s_nm, _, _ in get_live_top_gainers(TOP_GAINER_MAX_RANK))
+                    and (leaderboard is not None or
+                         any(s_nm == symbol for s_nm, _, _ in get_live_top_gainers(TOP_GAINER_MAX_RANK)))
                     and close_p <= MAX_ENTRY_PRICE
                 ):
                     sc_t = intra_g_t * math.log10(max(cturn_t / 1e6, 1.5)) * (rvol ** 0.4) * 20.0
@@ -968,7 +990,10 @@ async def stream_and_track():
                         is_range_breakout=True,
                     )
                     cand_t.is_top_gainer = True
-                    cand_t.ranked_at_sig = True
+                    cand_t.trigger_stamp = bar["timestamp"]
+                    cand_t.ranked_at_sig = leaderboard is None or any(
+                        name == symbol for name, _, _ in get_live_top_gainers(TOP_GAINER_MAX_RANK)
+                    )
                     cand_t.atr_pct = atr_pct_map.get(symbol, 1.0)
                     if CONFIRM_1BAR:
                         pending_confirmations[(symbol, "TOP")] = {
@@ -1278,8 +1303,13 @@ async def stream_and_track():
                         continue
                     al_a.is_exc = (not std_sec_ok) and cushioned_weak_brd
                 if not getattr(al_a, "ranked_at_sig", False):
-                    top_syms = {s_nm for s_nm, _, _ in get_live_top_gainers(TOP_GAINER_MAX_RANK)}
-                    if al_a.symbol not in top_syms:
+                    # Ordinary TOP signals already passed the original snapshot check.
+                    # Only the optional first entry can use completed ranks 6 through 15.
+                    if leaderboard is None:
+                        continue
+                    al_a.rising = leaderboard.signal(al_a.symbol, al_a.trigger_stamp, al_a.timestamp,
+                                                    trader.trades_today)
+                    if al_a.rising is None:
                         continue
                 eligible.append((sc_a, al_a))
             elif getattr(al_a, "is_stair", False):
@@ -1349,6 +1379,8 @@ async def stream_and_track():
                             or (now_t-last_seen[alert.symbol]).total_seconds() > 5):
                         print(f"[PAPER] Skipped {alert.symbol} due to a gap or stale quote.")
                         continue
+                if getattr(alert, "rising", None) and trader.trades_today:
+                    continue
                 entered = trader.evaluate_entry(
                     alert,
                     fill_price=last_ltp.get(alert.symbol, alert.current_price),
@@ -1356,6 +1388,8 @@ async def stream_and_track():
                     is_exc=bool(getattr(alert, "is_exc", False)),
                 )
                 if entered or alert.symbol in getattr(trader, "open_positions", {}):
+                    if entered and getattr(alert, "rising", None):
+                        record_rising_entry(trader.log_file.parent, alert, entered)
                     if getattr(alert, "is_top_gainer", False):
                         top_gainer_fired.add(alert.symbol)
                     if getattr(alert, "is_top_loser", False):
@@ -1466,6 +1500,10 @@ async def stream_and_track():
                                 pending_alerts.append((fc["score"], st_al))
                             stair_tracker.prune_old_ret30(keep_last=5)
 
+                    # Freeze the entire cross-section together. On-tick callbacks arrive in socket order.
+                    if leaderboard is not None and now_.second >= 2:
+                        cutoff = (now_ - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:00")
+                        leaderboard.finalize(cutoff)
                     # Allow two seconds for new-minute ticks across all sockets.
                     if pending_alerts and (not PAPER_SESSION or now_.second >= 2):
                         batch = list(pending_alerts)
@@ -1722,8 +1760,8 @@ def main():
     if sys.argv[1:] == ["--check"]:
         check()
         return
-    if sys.argv[1:] not in ([], ["--record-only"], ["--paper"]):
-        raise SystemExit("Usage: python -u stream_tracker.py [--check | --paper | --record-only]")
+    if sys.argv[1:] not in ([], ["--record-only"], ["--paper"], ["--paper", "--rising"]):
+        raise SystemExit("Usage: python -u stream_tracker.py [--check | --paper [--rising] | --record-only]")
     if not PAPER_SESSION:
         if not RECORD_ONLY:
             trader = make_tracker()
@@ -1748,8 +1786,14 @@ def main():
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError:
             raise SystemExit("This paper session is already running.") from None
+        mode_path = directory / "paper_mode.txt"
+        mode = "rising" if RISING else "baseline"
+        previous_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "baseline"
+        if (directory / "state.json").exists() and previous_mode != mode:
+            raise SystemExit(f"Existing paper trades used {previous_mode}. Resume that mode for today.")
+        mode_path.write_text(mode, encoding="utf-8")
         trader = make_trader(directory)
-        print(f"PAPER ONLY | journal {trader.log_file} | no real orders",flush=True)
+        print(f"PAPER ONLY | {mode} | journal {trader.log_file} | no real orders",flush=True)
         if now.time() >= MARKET_OPEN:
             print("[!] Late start. Entries require continuous observed minutes since 09:15.")
         try:

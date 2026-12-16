@@ -8,6 +8,7 @@ from datetime import time as dtime
 
 from config import BASE_DIR
 from engine import SpikeAlert
+from rising_leaders import rising_signal
 from historical_loader import report_coverage, load_hdfc_backtest_data
 from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
 
@@ -836,10 +837,16 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
         pnl_val = ((buy_px - exit_px) if is_short else (exit_px - buy_px)) * qty_shares
         return exit_ts, exit_px, peak_px, pnl_val, reason
 
+    test_rising = getattr(replay, "rule", "") == "rising"
+    first_top = {}
     rank_at_ts = {}
     for l_ts, l_items in leaderboard_snaps.items():
         l_items.sort(key=lambda x: x[0], reverse=True)
         rank_at_ts[l_ts] = {s_nm: r_i for r_i, (_, s_nm) in enumerate(l_items, 1)}
+        if test_rising:
+            for _, name in l_items[:5]:
+                # Symbols arrive in batches, so dictionary insertion order is not time order.
+                first_top[name] = min(first_top.get(name, l_ts), l_ts)
 
     loser_rank_at_ts = {}
     for l_ts, l_items in loser_snaps.items():
@@ -888,6 +895,10 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             action = ""
             req_brd = EARLY_MIN_MARKET_BREADTH_PCT if ((parse_bar_time(ts) or dtime(10, 0)) <= dtime(9, 21)) else MIN_MARKET_BREADTH_PCT
             cat_hit_cur = cat_engine.get_catalyst(a.symbol, ts) if (ENABLE_P8_CATALYST and cat_engine is not None) else None
+            early = None
+            if test_rising and a.direction == "TOP GAINER SURGE":
+                early = rising_signal(a.symbol, top_sig_ts_by_sym_ts[(a.symbol, ts)], ts,
+                                      rank_at_ts, first_top, b_ratio_cur, len(bought_trades))
             if a.current_price > slot_cap:
                 action = f"  --> [SKIPPED: > ₹{slot_cap:,.0f} slot]"
             elif sl_count >= MAX_SL_PER_DAY or (halted_today):
@@ -921,7 +932,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 or cushioned_weak_brd
             ):
                 action = "  --> [SKIPPED: Secondary [TOP] requires 10:15-13:15, RVOL>=8x, DG<=9.5%, Sc>=500]"
-            elif a.direction == "TOP GAINER SURGE" and rank_at_ts.get(top_sig_ts_by_sym_ts.get((a.symbol, ts), ts), {}).get(a.symbol, 999) > TOP_GAINER_MAX_RANK:
+            elif a.direction == "TOP GAINER SURGE" and early is None and rank_at_ts.get(top_sig_ts_by_sym_ts.get((a.symbol, ts), ts), {}).get(a.symbol, 999) > TOP_GAINER_MAX_RANK:
                 action = f"  --> [SKIPPED: Outside Top {TOP_GAINER_MAX_RANK} NSE Gainers]"
             elif a.direction == "TOP LOSER SHORT" and top_loser_tracker.get((a.symbol, target_date), False):
                 action = "  --> [SKIPPED: [TOP_L] already triggered for symbol today]"
@@ -1005,7 +1016,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     "pnl": pnl_val,
                     "reason": reason,
                     "score": score,
-                    "type": tag,
+                    "type": "[RISING]" if early else tag,
                 })
                 side_lbl = "SHORT" if a.direction in ("ORL BREAKDOWN SHORT", "TOP LOSER SHORT") else "BUY"
                 action = (

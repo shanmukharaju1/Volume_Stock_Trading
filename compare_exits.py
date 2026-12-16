@@ -91,7 +91,7 @@ class Replay:
         if not 0 < bar["open"] <= ranked.MAX_ENTRY_PRICE:
             return None
         entry = bar["open"] * (1 + self.slip)
-        if self.rule == "half_first_top":
+        if self.rule in ("half_first_top", "rising"):
             slot = first_top_budget(slot, alert.direction, prior_entries)
         qty = int(slot // entry)
         if qty < 1:
@@ -105,7 +105,7 @@ class Replay:
         return bar["timestamp"], entry, qty, bars[end]["timestamp"], price, peak, reason
 
 
-def compare_day(previous, current, date, complete_only=False):
+def compare_day(previous, current, date, complete_only=False, *, rules=RULES):
     history, rows = {}, {}
     for symbol, today in current.items():
         prior = previous.get(symbol, [])
@@ -119,7 +119,7 @@ def compare_day(previous, current, date, complete_only=False):
         return {}, "No symbols with a usable prior close"
     scores = {}
     for bps in (5, 10):
-        for rule in RULES:
+        for rule in rules:
             replay = Replay(rows, rule, bps)
             result = ranked.run_ranked_backtest(history, date, verbose=False, replay=replay)
             if replay.problem:
@@ -131,7 +131,9 @@ def compare_day(previous, current, date, complete_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--complete-only", action="store_true", help="Retrospective full-day universe diagnostic")
+    parser.add_argument("--rising", action="store_true", help="Compare half-first-TOP with early rising leaders")
     args = parser.parse_args()
+    rules = ("half_first_top", "rising") if args.rising else RULES
     if ranked.ENABLE_SHORT_ORL or ranked.ENABLE_TOP_LOSER or ranked.ENABLE_VREV_THRUST:
         raise SystemExit("Comparison supports the default long-only strategy.")
     archive = load_hdfc_backtest_data()
@@ -146,16 +148,17 @@ def main():
     dates = sorted(days)
     if len(dates) < 2:
         raise SystemExit("Record at least two sessions first.")
-    output = Path(__file__).parent / "logs" / ("complete_exits.csv" if args.complete_only else "exits.csv")
+    prefix = "complete_" if args.complete_only else ""
+    output = Path(__file__).parent / "logs" / (prefix + ("rising.csv" if args.rising else "exits.csv"))
     output.parent.mkdir(exist_ok=True)
     totals = defaultdict(float)
     count = 0
     with output.open("w", newline="", encoding="utf-8") as file:
-        labels = [f"{r}_{b}bps" for b in (5, 10) for r in RULES]
+        labels = [f"{r}_{b}bps" for b in (5, 10) for r in rules]
         writer = csv.DictWriter(file, fieldnames=["date", "prior_session", "excluded"] + labels)
         writer.writeheader()
         for prior, date in zip(dates, dates[1:]):
-            scores, issue = compare_day(days[prior], days[date], date, args.complete_only)
+            scores, issue = compare_day(days[prior], days[date], date, args.complete_only, rules=rules)
             print(date, issue or scores, flush=True)
             writer.writerow(dict(date=date, prior_session=prior, excluded=issue, **scores))
             if not issue:

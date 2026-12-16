@@ -37,6 +37,70 @@ EOD_1530_FALLBACK price as unreliable. Same-day restart restores paper
 positions and limits from state.json. Missed prices cannot be recovered.
 The session ends at 15:30 and never starts another day automatically.
 
+## Optional early entries on weak days
+
+Start with `python -u stream_tracker.py --paper --rising` after authentication.
+Use a single tracker for the day. The ordinary `--paper` command still runs
+the baseline. Once a trade is recorded, resume the same mode after a restart.
+
+The additional rule applies to the **first trade only**. The bot ranks
+positive day gains among stocks with at least INR 1 crore of observed
+turnover. It uses the existing TOP breakout checks, including at least
+2x relative volume, INR 2 crore of turnover, trend and opening-range checks.
+The earlier candidate must also meet all of these conditions.
+
+* At the breakout close, rank 6–15 with an improvement of at least five
+  places since the close five minutes earlier. Require a known prior rank.
+* The next minute closes at or above the breakout close and still ranks
+  6–15. No observed top-five close earlier that day or through confirmation.
+* At confirmation, 20% to under 50% of tracked stocks with a reference
+  price and completed candle are above their prior close. The paper feed
+  requires coverage of at least 80% of the mapped universe at all three
+  snapshots. Existing quote and risk checks still apply.
+
+The earlier TOP entry shares the single slot, INR 49,750 first TOP budget
+and dynamic exits. It can displace a later opportunity. The normal top-five
+route remains available. For an early fill, look for [RISING] in the console
+and `logs/paper_YYYY-MM-DD/rising_entries.csv` alongside the normal journal.
+This extra file is created on the first early fill.
+
+Run `python compare_exits.py --rising` after recording consecutive sessions.
+The paired daily totals in `logs/rising.csv` compare half_first_top against
+rising at 5 and 10 basis points of slippage per side. Dates with uncertain
+fills in either variant are excluded from both. The replay uses minute
+bars and the eligible historical universe. It cannot reconstruct socket
+timing, the feed coverage gate or real execution.
+
+### Exploratory comparison on 16 December 2026
+
+The same 28 dates and cost model as the first TOP study below were used.
+Three alternatives were tested. Admitting rising stocks across all eligible
+market conditions returned INR 26,774. Restricting them to 10:15 onward
+left the baseline unchanged. The weak-market version had these results.
+
+| Simulated portfolio | Baseline | With rising entries |
+|---|---:|---:|
+| Net at 5 bps per side | 24,871 | 27,405 |
+| Net at 10 bps per side | 21,301 | 23,742 |
+| Profitable sessions at 5 bps | 16/28 | 18/28 |
+| Largest closing drawdown at 5 bps | 5,465 | 3,871 |
+| Worst day at 5 bps | −1,643 | −1,643 |
+
+Only three sessions changed. The amounts below include all trades that day.
+
+| Date | Earlier entry, IST | First observed top-five close bar, IST | Baseline net INR | Rising net INR |
+|---|---|---|---:|---:|
+| 13 Nov | ONESOURCE 09:44 | None | −970.85 | −815.30 |
+| 16 Nov | VIJAYA 09:44 | 10:08 | −540.51 | 897.10 |
+| 10 Dec | MIDHANI 09:41 | 09:42 | −548.58 | 392.29 |
+
+The ONESOURCE trade itself lost INR 537.02. Later trades account for
+the smaller daily loss. Top-five timestamps are minute labels from the
+study watchlist and are only used to evaluate outcomes. The two earlier
+dates use the legacy archive and the December date uses Yahoo research
+data. This is a small, reused sample. Paper trading on new dates is needed
+to judge whether the improvement persists.
+
 ## Compare sizing and exits offline
 
 After recording consecutive sessions, run `python compare_exits.py`.
