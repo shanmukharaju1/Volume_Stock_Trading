@@ -45,6 +45,28 @@ class PaperTests(unittest.TestCase):
         with patch.object(sys, "argv", ["stream_tracker.py", "--live"]), self.assertRaises(SystemExit):
             stream.main()
 
+    def test_first_top_budget_only_applies_once(self):
+        stamp = "2026-12-17 10:00:00"
+        def signal(symbol):
+            return stream.SpikeAlert(symbol, stamp, 100, 1000, 250, 4, 4, True,
+                                     "TOP GAINER SURGE", atr_pct=0.4)
+        trader = stream.make_trader(self.root)
+        self.assertIsNone(trader.evaluate_entry(signal("SKIP"), 0, stamp))
+        first = trader.evaluate_entry(signal("ABC"), 100, stamp)
+        self.assertEqual(first.initial_quantity, int(49750 // first.entry_price))
+        self.assertEqual(first.stop_loss_pct, 0.9)
+        trader.update_price("ABC", 108, stamp, False)
+        restored = stream.make_trader(self.root)
+        next_trade = restored.evaluate_entry(signal("DEF"), 100, stamp)
+        self.assertEqual(next_trade.initial_quantity, int(99500 // next_trade.entry_price))
+
+    def test_first_non_top_uses_normal_budget(self):
+        stamp = "2026-12-17 10:00:00"
+        trader = stream.make_trader(self.root)
+        signal = stream.SpikeAlert("ABC", stamp, 100, 1000, 250, 4, 4, True, "GRADUAL CLIMBER")
+        first = trader.evaluate_entry(signal, 100, stamp)
+        self.assertEqual(first.initial_quantity, int(99500 // first.entry_price))
+
     def test_restored_position(self):
         trader = stream.make_trader(self.root)
         stamp = "2026-12-17 10:00:00"
@@ -99,6 +121,21 @@ class PaperTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_sizing_comparison_preserves_exit(self):
+        stamp = "2026-12-17 10:00:00"
+        signal = stream.SpikeAlert("ABC", stamp, 100, 1000, 250, 4, 4, True, "TOP GAINER SURGE")
+        bars = [dict(open=100, high=101, low=98, close=99, volume=10,
+                     timestamp="2026-12-17 " + t) for t in replay.CLOCK]
+        def simulate(rule, prior_entries):
+            model = replay.Replay({"ABC": bars}, rule, 5)
+            return model.simulate(signal, stamp, 99500, 0.4, 2000, prior_entries=prior_entries)
+        regular = simulate("dynamic", 0)
+        reduced = simulate("half_first_top", 0)
+        self.assertEqual(reduced[2], int(49750 // reduced[1]))
+        self.assertEqual(regular[2], int(99500 // regular[1]))
+        self.assertEqual(regular[3:], reduced[3:])
+        self.assertEqual(regular, simulate("half_first_top", 1))
+
     def test_stop_gaps_and_missing_data(self):
         bars = [dict(open=96, high=97, low=95, close=96, volume=10)]
         result = replay.simulate_exit(bars, 0, 100, 10, 1, 2000, "dynamic", False, 0)

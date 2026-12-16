@@ -74,6 +74,11 @@ def _day(ts: str) -> str:
     return ts[:10] if ts and len(ts) >= 10 else now_ist().strftime("%Y-%m-%d")
 
 
+def first_top_budget(slot: float, direction: str, prior_entries: int) -> float:
+    """Reduce only the first filled trade of a session when it is a TOP breakout."""
+    return slot * 0.5 if prior_entries == 0 and direction == "TOP GAINER SURGE" else slot
+
+
 class PaperTrader:
     def __init__(
         self,
@@ -348,6 +353,9 @@ class PaperTrader:
             and (self.weak_breadth_exc_min_breadth <= breadth_ratio < 0.50)
         )
 
+    def _entry_budget(self, alert, slot: float) -> float:
+        return slot
+
     def evaluate_entry(self, alert, fill_price: Optional[float] = None,
                        fill_time: Optional[str] = None, is_exc: bool = False) -> Optional[PaperPosition]:
         symbol = alert.symbol
@@ -403,7 +411,7 @@ class PaperTrader:
             eff_slot_amount = eff_slot_amount * self.weak_breadth_exc_slot_mult
         eq_ceiling = (self.capital if self.compound_equity else self.base_capital) + recycled_bonus
         alloc_cap = min(
-            eff_slot_amount,
+            self._entry_budget(alert, eff_slot_amount),
             eq_ceiling * (self.max_alloc_pct / 100.0),
             max(eq_ceiling - self._exposure(), 0.0),
         )

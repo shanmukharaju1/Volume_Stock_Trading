@@ -7,11 +7,12 @@ from pathlib import Path
 
 import backtest_ranked as ranked
 from historical_loader import load_hdfc_backtest_data
+from paper_trader import first_top_budget
 
 OPEN = datetime(2000, 1, 1, 9, 15)
 CLOCK = [(OPEN + timedelta(minutes=i)).strftime("%H:%M:00") for i in range(375)]
 INDEX = {t: i for i, t in enumerate(CLOCK)}
-RULES = ("dynamic", "top5m", "all5m")
+RULES = ("dynamic", "half_first_top", "top5m", "all5m")
 
 
 def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
@@ -81,7 +82,7 @@ class Replay:
         self.slip = bps / 10000
         self.problem = ""
 
-    def simulate(self, alert, stamp, slot, atr, room):
+    def simulate(self, alert, stamp, slot, atr, room, *, prior_entries):
         bars = self.rows[alert.symbol]
         start = INDEX[stamp[11:19]] + 1
         if start >= 374 or not all(bars[:start + 1]):
@@ -90,6 +91,8 @@ class Replay:
         if not 0 < bar["open"] <= ranked.MAX_ENTRY_PRICE:
             return None
         entry = bar["open"] * (1 + self.slip)
+        if self.rule == "half_first_top":
+            slot = first_top_budget(slot, alert.direction, prior_entries)
         qty = int(slot // entry)
         if qty < 1:
             return None

@@ -18,6 +18,10 @@ at a time in the existing virtual environment. No separate file download is need
 
 Each date starts with INR 100,000 of simulated capital, one long position,
 up to INR 99,500 per slot, at most three entries and a two-stop halt.
+If the first filled trade of the day is a TOP GAINER SURGE, the paper
+strategy halves that trade's budget to INR 49,750 before rounding down
+to whole shares. Unfilled signals do not count as trades. All other entries
+use the usual sizing and remaining risk checks. A restart restores the count.
 The INR 2,000 gross loss trigger can be exceeded by costs and price jumps.
 The trial uses dynamic exits, a 0.1542% cost allowance on buy value and
 0.05% slippage per side. Short, catalyst and staircase trades are off.
@@ -33,7 +37,7 @@ EOD_1530_FALLBACK price as unreliable. Same-day restart restores paper
 positions and limits from state.json. Missed prices cannot be recovered.
 The session ends at 15:30 and never starts another day automatically.
 
-## Compare exits offline
+## Compare sizing and exits offline
 
 After recording consecutive sessions, run `python compare_exits.py`.
 This reads only the local InvestRight archive and writes `logs/exits.csv`.
@@ -41,7 +45,9 @@ Review prior_session for missing dates and excluded for incomplete trades.
 An entire missing session cannot be inferred from this archive. Rankings
 depend on available symbols. The tool requires the previous 30 closing
 minutes, uses next-minute entries and compares dynamic exits against two
-five-minute weakness exits at two slippage assumptions. The optional
+five-minute weakness exits at two slippage assumptions. Compare the
+`dynamic` columns (original sizing) with `half_first_top` (current paper
+sizing). They use the same exit rules. The optional
 `--complete-only` changes the universe with hindsight and writes
 `logs/complete_exits.csv`. The standard backtest command retains its
 original execution assumptions.
@@ -49,6 +55,35 @@ original execution assumptions.
 See [the December simulation](research/exit_comparison_20261216.txt) for
 the historical Yahoo test. Raw Yahoo data stays outside the application.
 Run `python -m unittest -v test_investright test_paper_session` for offline tests.
+
+## First TOP sizing experiment, 16 December 2026
+
+The trial tested smaller first TOP positions after seeing how often these
+breakouts reversed. Only the position budget changes. The stock scan is unchanged.
+Each row compares matched daily portfolios at INR 100,000 fixed capital,
+0.1542% costs on purchases and 0.05% slippage per side. All results are
+simulated INR after costs. Drawdown uses daily closing equity.
+
+| Research sample | Sessions | Original net | Half first TOP net | Original green days | Half first TOP green days |
+|---|---:|---:|---:|---:|---:|
+| Earlier legacy archive, 2–17 Nov | 9 | 2,931 | 4,642 | 4 | 5 |
+| Yahoo study, 18 Nov–16 Dec | 19 | 18,710 | 20,229 | 11 | 11 |
+| Combined | 28 | 21,641 | 24,871 | 15 | 16 |
+
+Across the combined sample the worst day changed from −2,191 to −1,643,
+and closing drawdown fell from 7,561 to 5,465. With 0.10% slippage per
+side the totals were 17,983 and 21,301 respectively. Smaller positions
+also reduce winning trades. On the Yahoo sample the median day declined
+from 588 to 196. Restricting that sample to stocks with full-day coverage
+in hindsight reduced the number of green days from 12 to 11 out of 20.
+
+The earlier cache may mix sources. Neither dataset is an independent
+forward test. Excluded 3, 4 and 30 November because at least one of the
+matched replays had a missing or ambiguous price. Several alternative
+rules were explored on the same history, including entry confirmation,
+cooldowns and halting after a profit. Treat these numbers as exploratory.
+The application only reads InvestRight data for the paper and comparison
+commands. Use fresh sessions to evaluate this change.
 
 ## Live readiness
 

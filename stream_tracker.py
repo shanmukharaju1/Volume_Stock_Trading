@@ -17,7 +17,7 @@ import websockets
 
 from config import BASE_DIR, API_KEY, get_access_token, now_ist
 from engine import VolumeSpikeDetector, SpikeAlert
-from paper_trader import PaperTrader, CSV_HEADER, DEFAULT_STATE_FILE
+from paper_trader import PaperTrader, CSV_HEADER, DEFAULT_STATE_FILE, first_top_budget
 from historical_loader import preload_intraday_history, append_live_bars, flush_hdfc_cache
 from candles import CandleBuilder
 from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
@@ -263,6 +263,9 @@ class TrialCosts:
 
 
 class SessionTrader(PaperTrader):
+    def _entry_budget(self, alert, slot):
+        return first_top_budget(slot, alert.direction, self.trades_today)
+
     def evaluate_entry(self, alert, fill_price=None, fill_time=None, is_exc=False):
         if (getattr(alert, "is_short_orl", False) or getattr(alert, "is_top_loser", False)
                 or alert.direction not in {"OPENING GAP SURGE", "GRADUAL CLIMBER",
@@ -272,7 +275,8 @@ class SessionTrader(PaperTrader):
             return None
         result = super().evaluate_entry(alert, fill_price, fill_time, is_exc)
         if result:
-            print(f"[PAPER] {alert.symbol} {alert.direction} at {fill_time}", flush=True)
+            size_note = " | half-size first TOP" if self.trades_today == 1 and alert.direction == "TOP GAINER SURGE" else ""
+            print(f"[PAPER] {alert.symbol} {alert.direction} at {fill_time}{size_note}", flush=True)
         return result
 
     def _load_state(self):
@@ -1695,7 +1699,9 @@ def check():
         def example(sym):
             return SpikeAlert(sym,ts,100,1000,250,4,4,True,"TOP GAINER SURGE",atr_pct=0.4)
         one = test.evaluate_entry(example("DEMO_A"),100,ts)
-        if not one or test.evaluate_entry(example("DEMO_B"),100,ts):
+        if not one or one.initial_quantity != int((SLOT_AMOUNT * 0.5) // one.entry_price):
+            raise RuntimeError("First TOP position size check failed")
+        if test.evaluate_entry(example("DEMO_B"),100,ts):
             raise RuntimeError("Single-position check failed")
         test.update_price("DEMO_A",98.9,ts,False)
         test=make_trader(Path(loc))
@@ -1705,7 +1711,7 @@ def check():
         test.update_price("DEMO_B",98.9,ts,False)
         if test.can_open_new_trade()[0] or test.open_positions:
             raise RuntimeError("Paper loss halt check failed")
-    print(f"PASS | {len(mapped)} mapped symbols | paper entry, exit, restart and loss halt.")
+    print(f"PASS | {len(mapped)} mapped symbols | first TOP sizing, paper entry, exit, restart and loss halt.")
     print("Offline only. Run auth.py before the session. No feed or credentials checked.")
 
 

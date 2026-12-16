@@ -969,7 +969,8 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     eff_slot = min(base_slot, rem_room / (sl_est / 100.0)) if sl_est > 0 else base_slot
                 buy_ts, buy_price = ts, a.current_price
                 if replay is not None:
-                    trade = replay.simulate(a, ts, eff_slot, atr_val, day_loss_cap + realized_pnl_today)
+                    trade = replay.simulate(a, ts, eff_slot, atr_val, day_loss_cap + realized_pnl_today,
+                                            prior_entries=len(bought_trades))
                     if trade is None:
                         continue
                     buy_ts, buy_price, qty, exit_ts, exit_px, peak_px, reason = trade
