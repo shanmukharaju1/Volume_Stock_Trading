@@ -1,4 +1,5 @@
 import json
+import warnings
 import math
 import sys
 import time
@@ -7,7 +8,7 @@ from datetime import time as dtime
 
 from config import BASE_DIR
 from engine import SpikeAlert
-from historical_loader import backfill_missing_intraday_bars, load_hdfc_backtest_data
+from historical_loader import report_coverage, load_hdfc_backtest_data
 from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
 
 # ==============================================================================
@@ -829,6 +830,9 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             if TIME_STOP_MINUTES and b_idx == TIME_STOP_MINUTES and peak_px < buy_px * (1.0 + TIME_STOP_MIN_PEAK_PCT / 100.0):
                 exit_px = float(b["close"]); exit_ts = b_ts; reason = f"TSTOP({TIME_STOP_MINUTES}m)"; break
 
+        if reason == "EOD" and parse_bar_time(exit_ts) != EOD_EXIT_TIME:
+            warnings.warn(f"{sym_name} {exit_ts}: missing 15:29 IST candle. "
+                          "EOD exit uses the last available quote. Treat results as incomplete.")
         pnl_val = ((buy_px - exit_px) if is_short else (exit_px - buy_px)) * qty_shares
         return exit_ts, exit_px, peak_px, pnl_val, reason
 
@@ -1091,9 +1095,17 @@ def main():
         i += 1
 
     if pull_today:
-        target_bf = next((a for a in filtered_args if a.lower() != "all"), None)
-        backfill_missing_intraday_bars(list(sym_to_tok.keys()), target_date=target_bf)
-    historical_data = load_hdfc_backtest_data(list(sym_to_tok.keys()), refresh_from_hdfc=refresh_hdfc)
+        raise SystemExit("Historical downloads are unavailable in this InvestRight-only build. "
+                         "Run python stream_tracker.py --record-only during market hours. "
+                         "Use python backtest_ranked.py --coverage to inspect saved minutes.")
+    if "--coverage" in filtered_args:
+        day = next((a for a in filtered_args if a not in ("all", "--coverage")), None)
+        report_coverage(list(sym_to_tok), day)
+        return
+    try:
+        historical_data = load_hdfc_backtest_data(list(sym_to_tok.keys()), refresh_from_hdfc=refresh_hdfc)
+    except FileNotFoundError as e:
+        raise SystemExit(str(e)) from None
     all_dates = sorted({
         str(b.get("timestamp", "")).split(" ")[0]
         for bars in historical_data.values()
@@ -1101,6 +1113,8 @@ def main():
         if " " in str(b.get("timestamp", ""))
     })
 
+    if len(all_dates) < 2:
+        raise SystemExit("Record at least two InvestRight sessions. The first supplies prior bars.")
     if symbol_filter:
         print(f"\n[*] Running single-symbol Combo A inspection for {symbol_filter} across {len(all_dates) - 1} sessions...")
         hits = 0

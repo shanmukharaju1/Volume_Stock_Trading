@@ -1,4 +1,5 @@
 import json
+import sys
 import math
 import struct
 import asyncio
@@ -133,7 +134,12 @@ MIN_PREOPEN_GAP_PCT = 3.0
 MAX_PREOPEN_GAP_PCT = 15.0
 MIN_PREOPEN_TURNOVER_INR = 2500000.0
 
-if LIVE_MODE:
+if __name__ == "__main__" and sys.argv[1:] not in ([], ["--record-only"]):
+    raise SystemExit("Usage: python stream_tracker.py [--record-only]")
+RECORD_ONLY = "--record-only" in sys.argv[1:]
+if RECORD_ONLY:
+    trader = None
+elif LIVE_MODE:
     from broker_executor import HDFCBrokerExecutor
     trader = HDFCBrokerExecutor(
         is_live=True,
@@ -357,6 +363,8 @@ def decode_hdfc_binary_ticks(raw: bytes) -> list[tuple[str, float, int]]:
             _dump_mbp_sample(token_id, quote_bytes)
         quote = dict(_parse_proto_fields(quote_bytes))
         ltp = quote.get(1)
+        if isinstance(token_id, bytes):
+            token_id = token_id.decode("ascii", errors="ignore").removeprefix("NSE_")
         cum_vol = quote.get(9, 0)
         if isinstance(ltp, (int, float)) and ltp > 0:
             ticks.append((str(token_id), float(ltp), int(cum_vol or 0)))
@@ -373,12 +381,15 @@ def _parse_bar_time(ts_str: str):
 
 
 async def stream_and_track():
+    if RECORD_ONLY and now_ist().time() >= MARKET_CLOSE:
+        raise SystemExit("Regular session ended. Start before 09:15 IST for the next session.")
     token = get_access_token()
     if not token:
-        print("[-] Error: No valid session token found. Run auth.py first.")
-        return
+        raise SystemExit("No valid session token found. Run auth.py first.")
 
     sym_to_tok, tok_to_sym = load_token_map()
+    if not sym_to_tok:
+        raise SystemExit("No symbols in token_map.json")
     detector = VolumeSpikeDetector(
         window=20, rvol_threshold=MIN_RVOL, min_turnover_inr=MIN_TURNOVER_INR,
         max_base_range_pct=2.0, cooldown_bars=45,
@@ -417,7 +428,7 @@ async def stream_and_track():
     triggered_today: set = set(getattr(trader, "traded_syms_today", set()))
     pending_alerts: list = []
     pending_stair_cands: list = []
-    catalyst_engine = CatalystEngine(set(sym_to_tok.keys())) if (ENABLE_P8_CATALYST or ENABLE_STAIR_SLEEVE) else None
+    catalyst_engine = CatalystEngine(set(sym_to_tok.keys())) if not RECORD_ONLY and (ENABLE_P8_CATALYST or ENABLE_STAIR_SLEEVE) else None
     stair_tracker = StairTracker() if ENABLE_STAIR_SLEEVE else None
     if catalyst_engine is not None:
         catalyst_engine.start_live_polling(poll_interval_sec=60)
@@ -427,7 +438,7 @@ async def stream_and_track():
 
     today_str = now_ist().strftime("%Y-%m-%d")
     symbols_list = list(sym_to_tok.keys())
-    historical_data = preload_intraday_history(symbols_list, period="5d", interval="1m")
+    historical_data = {} if RECORD_ONLY else preload_intraday_history(symbols_list, previous_closes=prev_close_map)
 
     k5 = 2.0 / (5.0 + 1.0)
     k15 = 2.0 / (15.0 + 1.0)
@@ -533,7 +544,8 @@ async def stream_and_track():
             _w_br = _warm_bgrn.get(_w_ts, 0) / _warm_btot[_w_ts]
             if _w_br < breadth_state["min_today"]:
                 breadth_state["min_today"] = _w_br
-    print(f"[*] Engine warmed up ({len(prev_close_map)} stocks with prev_close). Ready for pre-open & live evaluation.")
+    if not RECORD_ONLY:
+        print(f"[*] Engine warmed up ({len(prev_close_map)} stocks with prev_close). Ready for pre-open & live evaluation.")
 
     ws_url = f"{WS_BASE}?api_key={API_KEY}&token={token}"
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
@@ -543,10 +555,13 @@ async def stream_and_track():
 
     print("\n" + "=" * 72)
     mode_str = f"LIVE BROKER (MAX {MAX_TRADES_PER_DAY} TRADES/DAY, HALT @ -₹{MAX_DAILY_LOSS_INR:,.0f})" if LIVE_MODE else "PAPER SIMULATOR"
+    if RECORD_ONLY:
+        mode_str = "RECORD ONLY - no orders, no simulated trades"
     print(f"   HDFC WEBSOCKET - {mode_str}")
     print("=" * 72)
     print(f"[*] Total Instruments   : {len(all_tokens)} (split across {len(socket_chunks)} sockets)")
-    print(f"[*] Slot Budget         : ₹{SLOT_AMOUNT:,.2f} (Max {MAX_SLOTS} concurrent | {MAX_TRADES_PER_DAY}/day)")
+    if not RECORD_ONLY:
+        print(f"[*] Slot Budget         : ₹{SLOT_AMOUNT:,.2f} (Max {MAX_SLOTS} concurrent | {MAX_TRADES_PER_DAY}/day)")
     if hasattr(trader, "log_file"):
         print(f"[*] Trades Journal      : {trader.log_file.name}")
     print("=" * 72 + "\n")
@@ -1244,13 +1259,39 @@ async def stream_and_track():
                     if getattr(alert, "is_top_loser", False):
                         top_loser_fired.add(alert.symbol)
 
+    def persist_completed(now):
+        for symbol, bars in builder.sweep(now):
+            append_live_bars(symbol, bars)
+        flush_hdfc_cache()
+
     async def housekeeping():
         beat = 0
+        close_saved = False
         while not shutdown.is_set():
             await asyncio.sleep(0.25)
             now_ = now_ist()
             t = now_.time()
             try:
+                if t >= MARKET_CLOSE and not close_saved:
+                    persist_completed(now_)
+                    close_saved = True
+                    print("[+] InvestRight close sweep saved. Only observed minutes were recorded.", flush=True)
+                    if RECORD_ONLY:
+                        from historical_loader import report_coverage
+                        report_coverage(symbols_list, today_str)
+                if RECORD_ONLY:
+                    if t >= MARKET_CLOSE:
+                        shutdown.set()
+                        return
+                    if t >= MARKET_OPEN:
+                        persist_completed(now_)
+                    beat += 1
+                    if beat % 120 == 0:
+                        active = sum(st["ticks"] > 0 for st in builder.state.values())
+                        print(f"[*] {now_:%H:%M:%S} IST  quotes {stats['quotes']:,}  "
+                              f"symbols seen this minute {active}/{len(all_tokens)}  "
+                              f"errors {stats['errors']}", flush=True)
+                    continue
                 if dtime(9, 14, 50) <= t < MARKET_OPEN and not state["preopen_previewed"]:
                     state["preopen_previewed"] = True
                     preview = scan_preopen_gappers(now_, mark_triggered=False)
@@ -1318,8 +1359,7 @@ async def stream_and_track():
                         execute_ranked_alerts(batch)
 
                 beat += 1
-                if beat % 1200 == 0:
-                    flush_hdfc_cache()
+                flush_hdfc_cache()
                 if beat % 40 == 0:
                     open_pos = getattr(trader, "open_positions", {})
                     mtm = 0.0
@@ -1348,17 +1388,24 @@ async def stream_and_track():
                     )
             except Exception:
                 stats["errors"] += 1
+                if RECORD_ONLY:
+                    shutdown.set()
+                    raise
                 if stats["errors"] <= 5:
                     print("\n[-] Housekeeping error:\n" + traceback.format_exc())
 
     def handle_quote(token_id: str, ltp: float, cum_vol: int):
         symbol = tok_to_sym.get(token_id)
-        if not symbol or ltp <= 0:
+        if not symbol or not math.isfinite(ltp) or ltp <= 0:
             return
         stats["quotes"] += 1
         now_ = now_ist()
         t = now_.time()
 
+        if RECORD_ONLY:
+            if MARKET_OPEN <= t < MARKET_CLOSE:
+                append_live_bars(symbol, builder.on_tick(symbol, now_, ltp, cum_vol))
+            return
         if PREOPEN_START <= t < MARKET_OPEN:
             preopen_ltp[symbol] = ltp
             if cum_vol > 0:
@@ -1410,6 +1457,8 @@ async def stream_and_track():
                     )
                     pending_alerts.append((score, alert))
 
+        if t >= MARKET_CLOSE:
+            return
         completed_bars = builder.on_tick(symbol, now_, ltp, cum_vol)
         if completed_bars:
             pending_alerts.extend(collect_alerts(symbol, completed_bars))
@@ -1445,6 +1494,12 @@ async def stream_and_track():
                 print("\n[-] Tick processing error:\n" + traceback.format_exc())
 
     async def run_socket_worker(conn_id: int, conn_tokens: list):
+        def disconnected():
+            symbols = (tok_to_sym[str(k)] for k in conn_tokens)
+            for sym, completed in builder.disconnect(symbols, now_ist()):
+                append_live_bars(sym, completed)
+            flush_hdfc_cache()
+
         sub_batches = [conn_tokens[i:i + 20] for i in range(0, len(conn_tokens), 20)]
         while not shutdown.is_set():
             try:
@@ -1464,15 +1519,19 @@ async def stream_and_track():
                         process_message(raw)
 
             except websockets.exceptions.ConnectionClosed as conn_err:
+                disconnected()
                 print(f"\n[!] [Socket {conn_id}] Disconnected ({conn_err}). Reconnecting in 3s...")
                 await asyncio.sleep(3)
             except Exception as e:
+                disconnected()
                 if _http_status(e) in (401, 403):
                     print(f"\n[-] [Socket {conn_id}] Handshake rejected (401/403): session token is invalid or expired. "
                           "Run auth.py and restart.")
                     shutdown.set()
+                    if RECORD_ONLY:
+                        raise PermissionError("InvestRight rejected the session. Run auth.py first.") from None
                     break
-                print(f"\n[-] [Socket {conn_id}] Stream error: {e}. Reconnecting in 5s...")
+                print(f"\n[-] [Socket {conn_id}] Stream error: {type(e).__name__}. Reconnecting in 5s...")
                 await asyncio.sleep(5)
 
     sweeper = asyncio.create_task(housekeeping())
@@ -1480,14 +1539,18 @@ async def stream_and_track():
         await asyncio.gather(*(
             run_socket_worker(i + 1, chunk) for i, chunk in enumerate(socket_chunks)
         ))
+        if sweeper.done():
+            sweeper.result()
     finally:
         shutdown.set()
         sweeper.cancel()
         if catalyst_engine is not None:
             catalyst_engine.stop_live_polling()
-        flush_hdfc_cache()
-        if getattr(trader, "open_positions", None):
-            trader.close_all_positions(current_prices=last_ltp, reason="SESSION_STOPPED")
+        try:
+            persist_completed(now_ist())
+        finally:
+            if getattr(trader, "open_positions", None):
+                trader.close_all_positions(current_prices=last_ltp, reason="SESSION_STOPPED")
 
 
 if __name__ == "__main__":

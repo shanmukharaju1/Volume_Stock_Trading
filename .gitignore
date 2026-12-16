@@ -6,6 +6,7 @@ live_daily_state.json
 
 # Large data caches, security master & logs
 hdfc_history_cache.pkl
+investright_1m.sqlite3*
 hdfc_security_master.csv
 *cache*.json
 .opt-expiry-cache/
