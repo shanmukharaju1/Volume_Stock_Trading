@@ -41,6 +41,52 @@ EOD_1530_FALLBACK price as unreliable. Same-day restart restores paper
 positions and limits from state.json. Missed prices cannot be recovered.
 The session ends at 15:30 and never starts another day automatically.
 
+## Protecting gains after an hour
+
+Paper mode automatically applies this exit to TOP (including rising entries)
+and GRADUAL CLIMBER (VOL). The clock starts at the entry minute. From
+60 minutes onward, if the highest observed price was at least 1% above
+the simulated entry but below 2%, exit on a quote at or below entry plus
+0.35%. The journal labels this exit `STALL_60M`. Existing protections
+handle peaks of 2% or more. GAP and WASH keep their own rules.
+
+For a 10:00 entry at INR 100 and a high of INR 101.50, the threshold is
+INR 100.35 from 11:00 onward. If the first available quote is INR 99.80,
+the simulator uses INR 99.80 before exit slippage. A loss is possible.
+A quote through the hard stop still counts toward the daily stop limit.
+
+After at least two consecutive recorded sessions run `python compare_exits.py`.
+It reads the local InvestRight archive and writes `logs/retention.csv`.
+Compare `confirmed` (previous exits) with `retention` (current exits).
+The replay uses peaks from earlier one-minute bars and next-minute entries.
+Paper trading sees individual quotes, so timing and prices can differ.
+At 5 bps per side, `peak_1pct` counts trades reaching +1% before the exit
+bar, `loss_after_1pct` counts those closing at a net loss and `stall_exits`
+counts the new exits. Check the excluded column before comparing totals.
+
+### Exploratory exit study through 16 December 2026
+
+These simulated INR results use the same 28 sessions, fixed INR 100,000
+and cost model as the confirmation study below. We compared multiple
+exit rules on the same history. The immediate +1% trigger reduced net
+by INR 9,292. The delayed exit changed three trades on only two dates.
+
+| Metric at 5 bps per side unless specified | Previous | With 60-minute exit |
+|---|---:|---:|
+| Net | 30,886 | 32,256 |
+| Net at 10 bps per side | 27,377 | 28,812 |
+| Profitable days | 18/28 | 19/28 |
+| Trades | 48 | 48 |
+| Losses after a 1% peak | 4/28 | 2/28 |
+| Maximum drawdown at daily closes | 4,117 | 3,731 |
+
+On 13 November the daily net rose from −970.85 to +151.37. On 9 December
+it rose from −1,214.59 to −967.25. The second day still had a loss.
+Including 4 and 30 November, both usable for this exit comparison, gives
+30 paired sessions and net INR 27,744 versus 29,114. A missing or ambiguous
+fill on 3 November still excludes that date. These small, reused samples
+need validation on new InvestRight paper sessions.
+
 ## Breakout confirmation and sizing
 
 Rising entries and these checks run automatically. For TOP and GRADUAL
@@ -50,9 +96,9 @@ If its high minus low exceeds twice the 14-bar average true range at the
 breakout, halve the remaining trade budget. For example, the first TOP
 can then use at most INR 24,875. GAP and WASH entries and exits are unchanged.
 
-After at least two consecutive recorded sessions run `python compare_exits.py`.
+To repeat the previous study, run `python compare_exits.py --confirmation`.
 It reads the local InvestRight archive and writes `logs/confirmation.csv`.
-Compare `rising` (previous rules) with `confirmed` (current rules) at 5 and
+Compare `rising` with `confirmed` (both before the 60-minute exit) at 5 and
 10 basis points of slippage per side. Trade counts, early stop counts and
 their combined net INR use 5 bps. Early stops include stop-loss exits in
 the entry minute and the next four minutes. Review excluded dates separately.
@@ -157,8 +203,7 @@ sizing only). They use the same exit rules. The optional
 rules but retains its original fill assumptions. Use the paired comparison
 for next-minute fills.
 
-See [the December simulation](research/exit_comparison_20261216.txt) for
-the historical Yahoo test. Raw Yahoo data stays outside the application.
+Raw Yahoo research data stays outside the application.
 Run `python -m unittest -v test_investright test_paper_session` for offline tests.
 
 ## First TOP sizing experiment, 16 December 2026

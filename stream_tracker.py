@@ -17,7 +17,7 @@ import websockets
 
 from config import BASE_DIR, API_KEY, get_access_token, now_ist
 from engine import VolumeSpikeDetector, SpikeAlert, breakout_scale
-from paper_trader import PaperTrader, CSV_HEADER, DEFAULT_STATE_FILE, first_top_budget
+from paper_trader import PaperTrader, CSV_HEADER, DEFAULT_STATE_FILE, first_top_budget, stalled_breakout_floor
 from historical_loader import preload_intraday_history, append_live_bars, flush_hdfc_cache
 from candles import CandleBuilder
 from rising_leaders import ClosedLeaderboard
@@ -281,6 +281,27 @@ class SessionTrader(PaperTrader):
                 size_note += " | wide confirmation, budget halved"
             print(f"[PAPER] {alert.symbol} {alert.direction} at {fill_time}{size_note}", flush=True)
         return result
+
+    def update_price(self, symbol, current_price, timestamp, is_bar_close=True):
+        pos = self.open_positions.get(symbol)
+        if not pos or current_price <= 0:
+            return
+        prior_peak = pos.highest_price
+        super().update_price(symbol, current_price, timestamp, is_bar_close)
+        if symbol not in self.open_positions or pos.is_short or pos.is_early_gap or pos.is_pm_wash:
+            return
+        # Persist the first qualifying tick even if a restart precedes the bar close.
+        if (prior_peak < pos.entry_price * 1.01 <= pos.highest_price
+                or prior_peak < pos.entry_price * 1.02 <= pos.highest_price):
+            self._save_state()
+        if pos.highest_price < pos.entry_price * 1.01:
+            return
+        # Entry-minute boundaries match the replay even on a delayed first quote.
+        start = datetime.fromisoformat(pos.entry_time[:16])
+        elapsed = datetime.fromisoformat(timestamp[:16]) - start
+        floor = stalled_breakout_floor(pos.entry_price, pos.highest_price, int(elapsed.total_seconds() // 60))
+        if floor and current_price <= floor:
+            self._exit_position(symbol, current_price, timestamp, "STALL_60M")
 
     def _load_state(self):
         if not self.state_file or not self.state_file.exists():
@@ -1791,7 +1812,7 @@ def main():
         except sqlite3.OperationalError:
             raise SystemExit("This paper session is already running.") from None
         mode_path = directory / "paper_mode.txt"
-        mode = "rising-confirmed"
+        mode = "rising-confirmed-retention"
         previous_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "baseline"
         if (directory / "state.json").exists() and previous_mode != mode:
             print(f"[!] Restoring earlier {previous_mode} state and limits. Mark today as a mixed session.")

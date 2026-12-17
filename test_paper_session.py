@@ -68,6 +68,52 @@ class PaperTests(unittest.TestCase):
         first = trader.evaluate_entry(signal, 100, stamp)
         self.assertEqual(first.initial_quantity, int(99500 // first.entry_price))
 
+    def open_breakout(self, direction="TOP GAINER SURGE"):
+        trader = stream.make_trader(self.root)
+        stamp = "2026-12-17 10:00:02"
+        alert = stream.SpikeAlert("ABC", stamp, 100, 1000, 250, 4, 4, True,
+                                  direction, atr_pct=0.4)
+        pos = trader.evaluate_entry(alert, 100, stamp)
+        self.assertIsNotNone(pos)
+        return trader, pos
+
+    def test_stall_exit_after_restart_uses_actual_quote(self):
+        trader, pos = self.open_breakout()
+        trader.update_price("ABC", pos.entry_price * 1.01, "2026-12-17 10:30:00", False)
+        restored = stream.make_trader(self.root)
+        restored.update_price("ABC", 100, "2026-12-17 10:59:59", False)
+        self.assertIn("ABC", restored.open_positions)
+        restored.update_price("ABC", 99.8, "2026-12-17 11:00:00", False)
+        trade, = restored.closed_trades
+        self.assertEqual(trade["reason"], "STALL_60M")
+        self.assertEqual(trade["exit_price"], round(99.8 * .9995, 2))
+        self.assertLess(trade["net_pnl"], 0)
+
+    def test_stall_floor_arms_late_and_keeps_winner_open(self):
+        trader, pos = self.open_breakout("GRADUAL CLIMBER")
+        trader.update_price("ABC", 100, "2026-12-17 11:00:00", False)
+        trader.update_price("ABC", 101.5, "2026-12-17 11:01:00", False)
+        trader.update_price("ABC", 100.6, "2026-12-17 11:01:01", False)
+        self.assertIn("ABC", trader.open_positions)
+        trader.update_price("ABC", pos.entry_price * 1.0035, "2026-12-17 11:02:00", False)
+        self.assertEqual(trader.closed_trades[0]["reason"], "STALL_60M")
+
+    def test_stall_preserves_stop_loss_count(self):
+        trader, pos = self.open_breakout()
+        trader.update_price("ABC", 101.5, "2026-12-17 10:32:00", False)
+        trader.update_price("ABC", 98, "2026-12-17 11:02:00", False)
+        self.assertEqual(trader.sl_today, 1)
+        self.assertTrue(trader.closed_trades[0]["reason"].startswith("ATR_SL"))
+
+    def test_stall_preserves_stronger_decay_after_restart(self):
+        trader, pos = self.open_breakout()
+        trader.update_price("ABC", 101.5, "2026-12-17 10:15:00", False)
+        pos.bars_held = 60
+        trader.update_price("ABC", 102.5, "2026-12-17 11:05:00", False)
+        restored = stream.make_trader(self.root)
+        restored.update_price("ABC", 101, "2026-12-17 11:06:00", False)
+        self.assertIn("DECAY", restored.closed_trades[0]["reason"])
+
     def test_restored_position(self):
         trader = stream.make_trader(self.root)
         stamp = "2026-12-17 10:00:00"
@@ -273,6 +319,36 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(regular[3:], reduced[3:])
         self.assertEqual(regular, simulate("half_first_top", 1))
         self.assertEqual(reduced, simulate("rising", 0))
+
+    def test_stall_boundaries(self):
+        floor = paper_trader.stalled_breakout_floor
+        self.assertEqual(floor(100, 101, 59), 0)
+        self.assertEqual(floor(100, 100.99, 60), 0)
+        self.assertAlmostEqual(floor(100, 101, 60), 100.35)
+        self.assertAlmostEqual(floor(100, 101.99, 61), 100.35)
+        self.assertEqual(floor(100, 102, 60), 0)
+
+    def test_stall_replay_uses_prior_peak_and_handles_gaps(self):
+        bars = [dict(open=100.5, high=100.8, low=100.2, close=100.4, volume=10) for _ in replay.CLOCK]
+        bars[60]["high"] = 101.5
+        def simulate(rule="retention", atr=0.5, room=2000):
+            return replay.simulate_exit(bars, 0, 100, 100, atr, room, rule, True, 0)
+        self.assertEqual(simulate("confirmed")[3], "EOD")
+        self.assertEqual(simulate(atr=-101), simulate("confirmed", atr=-101))
+        self.assertEqual(simulate(atr=-.9)[3], "gap_timer")
+        i, price, peak, why = simulate()
+        self.assertEqual((i, peak, why), (61, 101.5, "STALL_60M"))
+        self.assertAlmostEqual(price, 100.35)
+        bars[61].update(open=99.5, low=99.4)
+        self.assertEqual(simulate()[1::2], (99.5, "STALL_60M"))
+        self.assertEqual(simulate(room=40)[1::2], (99.5, "MAX_LOSS"))
+        bars[61].update(open=98, low=97)
+        self.assertEqual(simulate()[1::2], (98, "SL"))
+
+    def test_retention_audit_counts_losses_after_fees(self):
+        trades = [dict(peak_price=peak, buy_price=100, qty=10, pnl=pnl, reason=reason)
+                  for peak, pnl, reason in [(101, 1, "STALL_60M"), (100.9, -8, "SL"), (102, 4, "BE")]]
+        self.assertEqual(replay.retention_stats(trades), (2, 1, 1))
 
     def test_first_five_bars_only(self):
         trades = [dict(reason=reason, buy_ts="2026-12-17 09:59:00", exit_ts="2026-12-17 " + stamp,

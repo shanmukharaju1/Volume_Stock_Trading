@@ -7,12 +7,12 @@ from pathlib import Path
 
 import backtest_ranked as ranked
 from historical_loader import load_hdfc_backtest_data
-from paper_trader import first_top_budget
+from paper_trader import first_top_budget, stalled_breakout_floor
 
 OPEN = datetime(2000, 1, 1, 9, 15)
 CLOCK = [(OPEN + timedelta(minutes=i)).strftime("%H:%M:00") for i in range(375)]
 INDEX = {t: i for i, t in enumerate(CLOCK)}
-RULES = ("rising", "confirmed")
+RULES = ("confirmed", "retention")
 EXIT_STUDY = ("dynamic", "half_first_top", "top5m", "all5m")
 
 
@@ -29,7 +29,9 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
             return None
         held = i - start
         low, high, op = bar["low"], bar["high"], bar["open"]
-        stops = [(entry * (1 - stop_pct / 100), "SL"), (entry - room / qty, "MAX_LOSS")]
+        hard_stop = entry * (1 - stop_pct / 100)
+        daily_stop = entry - room / qty
+        stops = [(hard_stop, "SL"), (daily_stop, "MAX_LOSS")]
         gain = 100 * (peak / entry - 1)
         target = 7.5
         if gap:
@@ -47,6 +49,10 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
             if gain >= 2.5:
                 stops.append((peak * .988, "wash_trail"))
         else:
+            if rule == "retention":
+                floor = stalled_breakout_floor(entry, peak, held)
+                if floor:
+                    stops.append((floor, "STALL_60M"))
             if gain >= 2:
                 stops.append((entry * 1.0035, "BE"))
             if held >= 60 and gain >= 2:
@@ -57,6 +63,12 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
         stop, why = max(stops, key=lambda pair: pair[0])
         if op <= stop:
             price = op
+            # A gap through the hard stop still counts toward the daily halt.
+            if why == "STALL_60M":
+                if op <= hard_stop:
+                    why = "SL"
+                elif op <= daily_stop:
+                    why = "MAX_LOSS"
         elif i == 374:
             price, why = op, "EOD"
         elif held == 5 and (rule == "all5m" or (rule == "top5m" and top)) and bars[i-1]["close"] < entry:
@@ -92,7 +104,7 @@ class Replay:
         if not 0 < bar["open"] <= ranked.MAX_ENTRY_PRICE:
             return None
         entry = bar["open"] * (1 + self.slip)
-        if self.rule in ("half_first_top", "rising", "confirmed"):
+        if self.rule in ("half_first_top", "rising", "confirmed", "retention"):
             slot = first_top_budget(slot, alert.direction, prior_entries)
         qty = int(slot // entry)
         if qty < 1:
@@ -117,6 +129,13 @@ def early_stop_stats(trades):
             fee = trade["buy_price"] * trade["qty"] * ranked.HDFC_ALL_IN_COST_RATE
             stops.append(trade["pnl"] - fee)
     return len(stops), round(sum(stops), 2)
+
+
+def retention_stats(trades):
+    """Count peaks known before the exit bar, and losses after a 1% rise."""
+    reached = [t for t in trades if t["peak_price"] >= t["buy_price"] * 1.01]
+    losses = [t for t in reached if t["pnl"] < t["buy_price"] * t["qty"] * ranked.HDFC_ALL_IN_COST_RATE]
+    return len(reached), len(losses), sum(t["reason"] == "STALL_60M" for t in trades)
 
 
 def compare_day(previous, current, date, complete_only=False, *, rules=RULES, audit=None):
@@ -145,6 +164,10 @@ def compare_day(previous, current, date, complete_only=False, *, rules=RULES, au
                 stops, net = early_stop_stats(result["trades"])
                 details[rule + "_early_stops"] = stops
                 details[rule + "_early_stop_net"] = net
+                reached, reversed_count, exits = retention_stats(result["trades"])
+                details[rule + "_peak_1pct"] = reached
+                details[rule + "_loss_after_1pct"] = reversed_count
+                details[rule + "_stall_exits"] = exits
     if audit is not None:
         audit.update(details)
     return scores, ""
@@ -154,10 +177,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--complete-only", action="store_true", help="Retrospective full-day universe diagnostic")
     study = parser.add_mutually_exclusive_group()
+    study.add_argument("--confirmation", action="store_true", help="Historical comparison of breakout confirmation")
     study.add_argument("--rising", action="store_true", help="Historical comparison of the original rising rule")
     study.add_argument("--exits", action="store_true", help="Historical comparison of alternative exits")
     args = parser.parse_args()
-    rules = ("half_first_top", "rising") if args.rising else EXIT_STUDY if args.exits else RULES
+    if args.rising:
+        rules, name = ("half_first_top", "rising"), "rising.csv"
+    elif args.exits:
+        rules, name = EXIT_STUDY, "exits.csv"
+    elif args.confirmation:
+        rules, name = ("rising", "confirmed"), "confirmation.csv"
+    else:
+        rules, name = RULES, "retention.csv"
     if ranked.ENABLE_SHORT_ORL or ranked.ENABLE_TOP_LOSER or ranked.ENABLE_VREV_THRUST:
         raise SystemExit("Comparison supports the default long-only strategy.")
     archive = load_hdfc_backtest_data()
@@ -173,14 +204,14 @@ def main():
     if len(dates) < 2:
         raise SystemExit("Record at least two sessions first.")
     prefix = "complete_" if args.complete_only else ""
-    name = "rising.csv" if args.rising else "exits.csv" if args.exits else "confirmation.csv"
     output = Path(__file__).parent / "logs" / (prefix + name)
     output.parent.mkdir(exist_ok=True)
     totals = defaultdict(float)
     count = 0
     with output.open("w", newline="", encoding="utf-8") as file:
         labels = [f"{r}_{b}bps" for b in (5, 10) for r in rules]
-        audit_labels = [r + suffix for r in rules for suffix in ("_trades", "_early_stops", "_early_stop_net")]
+        suffixes = ("_trades", "_early_stops", "_early_stop_net", "_peak_1pct", "_loss_after_1pct", "_stall_exits")
+        audit_labels = [r + suffix for r in rules for suffix in suffixes]
         writer = csv.DictWriter(file, fieldnames=["date", "prior_session", "excluded"] + labels + audit_labels)
         writer.writeheader()
         for prior, date in zip(dates, dates[1:]):

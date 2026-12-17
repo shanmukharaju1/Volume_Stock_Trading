@@ -79,6 +79,13 @@ def first_top_budget(slot: float, direction: str, prior_entries: int) -> float:
     return slot * 0.5 if prior_entries == 0 and direction == "TOP GAINER SURGE" else slot
 
 
+def stalled_breakout_floor(entry: float, peak: float, held_minutes: int) -> float:
+    """Supplement the existing, stronger 2% peak locks for TOP and VOL only."""
+    if held_minutes >= 60 and entry > 0 and entry * 1.01 <= peak < entry * 1.02:
+        return entry * 1.0035
+    return 0.0
+
+
 class PaperTrader:
     def __init__(
         self,

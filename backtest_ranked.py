@@ -8,7 +8,7 @@ from datetime import time as dtime
 
 from config import BASE_DIR
 from engine import SpikeAlert, breakout_scale
-from paper_trader import first_top_budget
+from paper_trader import first_top_budget, stalled_breakout_floor
 from rising_leaders import rising_signal
 from historical_loader import report_coverage, load_hdfc_backtest_data
 from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
@@ -191,7 +191,7 @@ def _get_bt_catalyst_engine(universe_syms) -> CatalystEngine:
 
 def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool = True, symbol_filter: str | None = None, day_equity: float = BASE_CAPITAL, *, replay=None):
     t0 = time.time()
-    current_strategy = replay is None or replay.rule == "confirmed"
+    current_strategy = replay is None or replay.rule in ("confirmed", "retention")
     active_eq = float(day_equity) if COMPOUND_EQUITY else BASE_CAPITAL
     slot_cap = round(active_eq * DEPLOYABLE_CAPITAL_PCT, 2)
     day_loss_cap = round(active_eq * (DAILY_LOSS_PCT / 100.0), 2)
@@ -759,6 +759,19 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     exit_px = peak_px * 1.010; exit_ts = b_ts; reason = "SHORT_TRAIL(-1.0%)"; break
                 continue
             prev_pk = peak_px
+            # The first post-entry bar starts at the fill boundary in this
+            # close-entry model. Its own high cannot activate a stop on its low.
+            if not is_gap and not is_wash:
+                floor = stalled_breakout_floor(buy_px, prev_pk, b_idx - 1)
+                if floor and lo <= floor:
+                    exit_px = min(float(b["open"]), floor)
+                    exit_ts = b_ts
+                    reason = "STALL_60M"
+                    if sl_pct and exit_px <= buy_px * (1.0 - sl_pct / 100.0):
+                        reason = f"ATR_SL(-{sl_pct:.2f}%)"
+                    elif (buy_px - exit_px) * qty_shares >= day_loss_cap + realized_pnl_today:
+                        reason = f"MAX_LOSS(-₹{day_loss_cap:,.0f})"
+                    break
             if hi > peak_px:
                 peak_px = hi
             gap_be_mult = 1.014 if (is_gap and sl_pct <= 0.60) else 1.020
