@@ -23,7 +23,7 @@ CSV_HEADER = [
 @dataclass
 class CostModel:
     brokerage_flat: float = 20.0
-    brokerage_pct: float = 0.03
+    brokerage_pct: Optional[float] = 0.03
     stt_sell_pct: float = 0.025
     exch_pct: float = 0.00297
     sebi_pct: float = 0.0001
@@ -32,13 +32,28 @@ class CostModel:
     slippage_bps: float = 5.0
 
     def order_cost(self, side: str, turnover: float) -> float:
-        brokerage = min(self.brokerage_flat, turnover * self.brokerage_pct / 100.0)
+        brokerage = (self.brokerage_flat if self.brokerage_pct is None else
+                     min(self.brokerage_flat, turnover * self.brokerage_pct / 100.0))
         exch = turnover * self.exch_pct / 100.0
         sebi = turnover * self.sebi_pct / 100.0
         gst = (brokerage + exch + sebi) * self.gst_pct / 100.0
         stt = turnover * self.stt_sell_pct / 100.0 if side == "SELL" else 0.0
         stamp = turnover * self.stamp_buy_pct / 100.0 if side == "BUY" else 0.0
         return brokerage + exch + sebi + gst + stt + stamp
+
+
+# Paper assumptions only. Both the entry and the exit incur a fixed order fee.
+PAPER_COSTS = CostModel(brokerage_flat=20.0, brokerage_pct=None)
+RECOVERY_BREADTH = 0.35
+
+
+def simulated_fees(entry, exit_price, qty):
+    return PAPER_COSTS.order_cost("BUY", entry * qty) + PAPER_COSTS.order_cost("SELL", exit_price * qty)
+
+
+def recovery_allows_entry(stop_count, breadth):
+    """After a hard stop, wait for broad enough participation before buying again."""
+    return not stop_count or (breadth is not None and RECOVERY_BREADTH <= breadth <= 1.0)
 
 
 @dataclass

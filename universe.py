@@ -75,7 +75,7 @@ def get_market_universe(refresh: bool = False) -> list[str]:
         if not df_idx.empty and "Symbol" in df_idx.columns:
             downloaded_any = True
             for sym in df_idx["Symbol"].dropna().str.strip().tolist():
-                if not sym.startswith("DUMMY") and "-" not in sym:
+                if sym and not sym.startswith("DUMMY"):
                     symbols.add(sym)
             print(f"    -> Successfully pulled {key}")
 

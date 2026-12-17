@@ -8,7 +8,7 @@ from datetime import time as dtime
 
 from config import BASE_DIR
 from engine import SpikeAlert, breakout_scale
-from paper_trader import first_top_budget, stalled_breakout_floor
+from paper_trader import first_top_budget, stalled_breakout_floor, simulated_fees, recovery_allows_entry
 from rising_leaders import rising_signal
 from historical_loader import report_coverage, load_hdfc_backtest_data
 from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
@@ -136,8 +136,6 @@ TIER1_BE_ACTIVATE_PCT = 0.0
 TIER1_BE_LOCK_PCT = 0.15
 
 # Verified HDFC Contract-Note All-In Round-Trip Cost Rate (0.1542% of single-side turnover)
-HDFC_ALL_IN_COST_RATE = 0.001542
-HDFC_MIS_COST_RATE = 0.0006
 TOKEN_MAP_FILE = BASE_DIR / "token_map.json"
 
 
@@ -191,7 +189,9 @@ def _get_bt_catalyst_engine(universe_syms) -> CatalystEngine:
 
 def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool = True, symbol_filter: str | None = None, day_equity: float = BASE_CAPITAL, *, replay=None):
     t0 = time.time()
-    current_strategy = replay is None or replay.rule in ("confirmed", "retention")
+    recovery = replay is None or replay.rule == "recovery"
+    current_strategy = recovery or replay.rule in ("confirmed", "retention")
+    recovery_skips = 0
     active_eq = float(day_equity) if COMPOUND_EQUITY else BASE_CAPITAL
     slot_cap = round(active_eq * DEPLOYABLE_CAPITAL_PCT, 2)
     day_loss_cap = round(active_eq * (DAILY_LOSS_PCT / 100.0), 2)
@@ -705,7 +705,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
     if verbose:
         print("\n" + "=" * 116)
         print(
-            f"  INSTANT EXECUTION LOG ({target_date}) — 1 SLOT x ₹{slot_cap:,.0f} "
+            f"  SIMULATED EXECUTION LOG ({target_date}) — 1 SLOT x ₹{slot_cap:,.0f} "
             f"| MAX {MAX_TRADES_PER_DAY} TRADES/DAY | DAILY LOSS HALT: -₹{day_loss_cap:,.0f} ({time.time() - t0:.2f}s)"
         )
         print("=" * 116)
@@ -908,7 +908,8 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             and b_tot_cur > 0
             and (WEAK_BREADTH_EXC_MIN_BREADTH <= b_ratio_cur < MIN_MARKET_BREADTH_PCT)
         )
-        for rank_idx, (score, a) in enumerate(batch[:10], 1):
+        # Do not let ten ineligible alerts crowd a valid candidate out of the scan.
+        for rank_idx, (score, a) in enumerate(batch, 1):
             if not a.confirmation_scale:
                 continue
             is_exc_trade = False
@@ -973,6 +974,9 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 action = f"  --> [SKIPPED: [STAIR] Breadth {b_ratio_cur:.1%} < {STAIR_MIN_BREADTH_PCT:.0%}]"
             elif a.direction not in ("PM WASHOUT RECLAIM", "ORL BREAKDOWN SHORT", "TOP GAINER SURGE", "TOP LOSER SHORT", "VREV THRUST LONG", "STAIRCASE RS BREAKOUT") and req_brd > 0 and breadth_tot[ts] > 0 and (breadth_grn[ts] / breadth_tot[ts]) < req_brd and not cat_hit_cur and not (a.direction == "GRADUAL CLIMBER" and ((b_ratio_cur >= VOL_TOP5_BYPASS_MIN_BREADTH and rank_at_ts.get(ts, {}).get(a.symbol, 999) <= TOP_GAINER_MAX_RANK) or cushioned_weak_brd)):
                 action = f"  --> [SKIPPED: Market Breadth {breadth_grn[ts] / breadth_tot[ts]:.1%} < {req_brd:.0%}]"
+            elif recovery and not recovery_allows_entry(sl_count, b_ratio_cur if b_tot_cur else None):
+                recovery_skips += 1
+                action = f"  --> [SKIPPED: Market breadth after stop {b_ratio_cur:.1%}]"
             elif a.symbol not in bought_syms:
                 if a.direction == "TOP GAINER SURGE" and len(bought_trades) > 0:
                     std_sec_ok = (
@@ -1011,7 +1015,6 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                         continue
                     buy_ts, buy_price, qty, exit_ts, exit_px, peak_px, reason = trade
                     pnl_val = (exit_px - buy_price) * qty
-                    tr_fee = buy_price * qty * HDFC_ALL_IN_COST_RATE
                 else:
                     qty = int(eff_slot // a.current_price)
                     if qty < 1:
@@ -1019,7 +1022,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                             print(f"  #{rank_idx:<2} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f} | Gain: {a.price_change_pct:+6.2f}% | RVOL: {a.rvol:6.2f}x | Score: {score:8.2f}  --> [SKIPPED: Safe slot ₹{eff_slot:,.0f} < share price]")
                         continue
                     exit_ts, exit_px, peak_px, pnl_val, reason = simulate_trade_outcome(a.symbol, ts, a.current_price, qty, atr_val)
-                    tr_fee = (a.current_price * qty) * (HDFC_MIS_COST_RATE if a.direction in ("ORL BREAKDOWN SHORT", "TOP LOSER SHORT") else HDFC_ALL_IN_COST_RATE)
+                tr_fee = simulated_fees(buy_price, exit_px, qty)
                 prev_net_today = realized_net_today
                 realized_pnl_today += pnl_val
                 realized_net_today += (pnl_val - tr_fee)
@@ -1035,6 +1038,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     "buy_ts": buy_ts,
                     "exit_ts": exit_ts,
                     "buy_price": buy_price,
+                    "fee": tr_fee,
                     "exit_price": exit_px,
                     "peak_price": peak_px,
                     "qty": qty,
@@ -1045,7 +1049,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 })
                 side_lbl = "SHORT" if a.direction in ("ORL BREAKDOWN SHORT", "TOP LOSER SHORT") else "BUY"
                 action = (
-                    f"  --> [{side_lbl} #{len(bought_trades)}/{MAX_TRADES_PER_DAY} @ ₹{a.current_price:.2f} x {qty} "
+                    f"  --> [{side_lbl} #{len(bought_trades)}/{MAX_TRADES_PER_DAY} @ ₹{buy_price:.2f} x {qty} "
                     f"-> Exit {exit_ts.split(' ')[1]} @ ₹{exit_px:.2f} ({reason}) | P&L: ₹{pnl_val:+,.2f}]"
                 )
             if verbose:
@@ -1069,10 +1073,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             )
 
     total_invested = sum(tr["buy_price"] * tr["qty"] for tr in bought_trades)
-    total_fees = sum(
-        (tr["buy_price"] * tr["qty"]) * (HDFC_MIS_COST_RATE if tr.get("type") in ("[SHORT]", "[TOP_L]") else HDFC_ALL_IN_COST_RATE)
-        for tr in bought_trades
-    )
+    total_fees = sum(tr["fee"] for tr in bought_trades)
     total_pnl = sum(tr["pnl"] for tr in bought_trades)
 
     if verbose:
@@ -1103,7 +1104,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             print("-" * 124)
             print(
                 f"[*] Slot: ₹{slot_cap:,.0f} | Trades: {len(bought_trades)}/{MAX_TRADES_PER_DAY} "
-                f"| Gross: ₹{total_pnl:+,.2f} | Est HDFC Fees (0.1542%): -₹{est_cost:,.2f} "
+                f"| Gross: ₹{total_pnl:+,.2f} | Estimated order costs: -₹{est_cost:,.2f} "
                 f"| Net Take-Home: ₹{net_after_fees:+,.2f} ({total_ret_pct:+.2f}%)"
             )
         print("=" * 124)
@@ -1114,6 +1115,9 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
         "alerts": all_day_alerts,
         "invested": total_invested,
         "fees": total_fees,
+        "recovery_skips": recovery_skips,
+        # End-of-day ranks are diagnostic only. Never feed them back into decisions.
+        "leaders": [sym for sym, rank in rank_at_ts.get(target_date + " 15:29:00", {}).items() if rank <= 10],
         "pnl": total_pnl,
     }
 
@@ -1163,11 +1167,29 @@ def main():
 
     if len(all_dates) < 2:
         raise SystemExit("Record at least two InvestRight sessions. The first supplies prior bars.")
+    # Use the same next-minute, gap-aware fill model as the paired paper replay.
+    from compare_exits import split_days, prepare_session, Replay
+    days = split_days(historical_data)
+    previous = dict(zip(all_dates[1:], all_dates))
+    print("[*] Paper replay | next-minute entries | 5 bps per side | INR 20 per order plus estimated charges")
+
+    def run_session(day, verbose, equity=BASE_CAPITAL):
+        history, rows = prepare_session(days.get(previous.get(day), {}), days.get(day, {}))
+        model = Replay(rows, "recovery", 5)
+        if history:
+            result = run_ranked_backtest(history, day, verbose=verbose, day_equity=equity, replay=model)
+            if not model.problem:
+                return result
+        print(f"[!] Excluded {day} from totals: {model.problem or 'no usable prior close or opening bars'}")
+        return None
+
     if symbol_filter:
         print(f"\n[*] Running single-symbol Combo A inspection for {symbol_filter} across {len(all_dates) - 1} sessions...")
         hits = 0
         for d in all_dates[1:]:
-            res = run_ranked_backtest(historical_data, d, verbose=False, symbol_filter=symbol_filter)
+            res = run_session(d, False)
+            if res is None:
+                continue
             sym_alerts = [(sc, a) for sc, a in res["alerts"] if a.symbol == symbol_filter]
             sym_trades = [t for t in res["trades"] if t["symbol"] == symbol_filter]
             if sym_alerts or sym_trades:
@@ -1196,8 +1218,10 @@ def main():
         pending_t1_gain = 0.0
         for d in all_dates[1:]:
             day_eq = settled_eq if COMPOUND_EQUITY else BASE_CAPITAL
-            r = run_ranked_backtest(historical_data, d, verbose=(d == all_dates[-1]), day_equity=day_eq)
-            est_fee = r.get("fees", r["invested"] * HDFC_ALL_IN_COST_RATE)
+            r = run_session(d, d == all_dates[-1], day_eq)
+            if r is None:
+                continue
+            est_fee = r["fees"]
             net_d = r["pnl"] - est_fee
             cum_net += net_d
             r["net_d"] = net_d
@@ -1211,6 +1235,9 @@ def main():
                     settled_eq = max(settled_eq + net_d, 25000.0)
                     pending_t1_gain = 0.0
 
+        print(f"[*] Included {len(results)} of {len(all_dates)-1} sessions")
+        if not results:
+            return
         mode_hdr = f"T+1 CNC COMPOUNDED (START ₹{BASE_CAPITAL:,.0f} -> END ₹{BASE_CAPITAL + cum_net:,.0f})" if COMPOUND_EQUITY else f"FIXED ₹{BASE_CAPITAL:,.0f} CAPITAL"
         print("\n" + "=" * 136)
         print(f"  MULTI-DAY SUMMARY ({all_dates[1]} to {all_dates[-1]} | {mode_hdr} | 99.5% SLOT | -{DAILY_LOSS_PCT:.1f}% HALT)")
@@ -1226,19 +1253,21 @@ def main():
                 f"₹{r['pnl']:>+10,.2f} ₹{r['net_d']:>+10,.2f} {ret:>+7.2f}% ₹{r['cum_net']:>+11,.2f}  {syms}"
             )
             tot_inv += r["invested"]
-            tot_fees_all += r.get("fees", r["invested"] * HDFC_ALL_IN_COST_RATE)
+            tot_fees_all += r["fees"]
             tot_gross += r["pnl"]
             tot_net += r["net_d"]
         tot_ret = (tot_net / BASE_CAPITAL * 100.0) if BASE_CAPITAL > 0 else 0.0
         print("-" * 136)
         print(
             f"[*] TURNOVER: ₹{tot_inv:,.2f} | GROSS: ₹{tot_gross:+,.2f} "
-            f"| FEES (CNC 0.1542% / MIS 0.06%): -₹{tot_fees_all:,.2f} "
+            f"| ESTIMATED ORDER COSTS: -₹{tot_fees_all:,.2f} "
             f"| NET TAKE-HOME PROFIT: ₹{tot_net:+,.2f} ({tot_ret:+.2f}% on ₹{BASE_CAPITAL:,.0f} capital)"
         )
         print("=" * 136)
     else:
-        run_ranked_backtest(historical_data, all_dates[-1], verbose=True)
+        if len(all_dates) < 2:
+            raise SystemExit("A prior session is required.")
+        run_session(all_dates[-1], True)
 
 
 if __name__ == "__main__":

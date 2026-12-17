@@ -12,7 +12,7 @@ from paper_trader import first_top_budget, stalled_breakout_floor
 OPEN = datetime(2000, 1, 1, 9, 15)
 CLOCK = [(OPEN + timedelta(minutes=i)).strftime("%H:%M:00") for i in range(375)]
 INDEX = {t: i for i, t in enumerate(CLOCK)}
-RULES = ("confirmed", "retention")
+RULES = ("retention", "recovery")
 EXIT_STUDY = ("dynamic", "half_first_top", "top5m", "all5m")
 
 
@@ -49,7 +49,7 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
             if gain >= 2.5:
                 stops.append((peak * .988, "wash_trail"))
         else:
-            if rule == "retention":
+            if rule in ("retention", "recovery"):
                 floor = stalled_breakout_floor(entry, peak, held)
                 if floor:
                     stops.append((floor, "STALL_60M"))
@@ -104,7 +104,7 @@ class Replay:
         if not 0 < bar["open"] <= ranked.MAX_ENTRY_PRICE:
             return None
         entry = bar["open"] * (1 + self.slip)
-        if self.rule in ("half_first_top", "rising", "confirmed", "retention"):
+        if self.rule in ("half_first_top", "rising", "confirmed", "retention", "recovery"):
             slot = first_top_budget(slot, alert.direction, prior_entries)
         qty = int(slot // entry)
         if qty < 1:
@@ -126,7 +126,7 @@ def early_stop_stats(trades):
             continue
         elapsed = datetime.fromisoformat(trade["exit_ts"]) - datetime.fromisoformat(trade["buy_ts"])
         if timedelta(0) <= elapsed < timedelta(minutes=5):
-            fee = trade["buy_price"] * trade["qty"] * ranked.HDFC_ALL_IN_COST_RATE
+            fee = trade["fee"]
             stops.append(trade["pnl"] - fee)
     return len(stops), round(sum(stops), 2)
 
@@ -134,11 +134,11 @@ def early_stop_stats(trades):
 def retention_stats(trades):
     """Count peaks known before the exit bar, and losses after a 1% rise."""
     reached = [t for t in trades if t["peak_price"] >= t["buy_price"] * 1.01]
-    losses = [t for t in reached if t["pnl"] < t["buy_price"] * t["qty"] * ranked.HDFC_ALL_IN_COST_RATE]
+    losses = [t for t in reached if t["pnl"] < t["fee"]]
     return len(reached), len(losses), sum(t["reason"] == "STALL_60M" for t in trades)
 
 
-def compare_day(previous, current, date, complete_only=False, *, rules=RULES, audit=None):
+def prepare_session(previous, current, complete_only=False):
     history, rows = {}, {}
     for symbol, today in current.items():
         prior = previous.get(symbol, [])
@@ -148,8 +148,16 @@ def compare_day(previous, current, date, complete_only=False, *, rules=RULES, au
             continue
         rows[symbol] = today
         history[symbol] = [b for b in prior if b][-200:] + [b for b in today if b]
+    # A late-only capture has no open-to-entry path in this full-session model.
+    if not any(bars[0] for bars in rows.values()):
+        return {}, {}
+    return history, rows
+
+
+def compare_day(previous, current, date, complete_only=False, *, rules=RULES, audit=None):
+    history, rows = prepare_session(previous, current, complete_only)
     if not history:
-        return {}, "No symbols with a usable prior close"
+        return {}, "No usable prior close or opening bars"
     scores = {}
     details = {}
     for bps in (5, 10):
@@ -168,15 +176,38 @@ def compare_day(previous, current, date, complete_only=False, *, rules=RULES, au
                 details[rule + "_peak_1pct"] = reached
                 details[rule + "_loss_after_1pct"] = reversed_count
                 details[rule + "_stall_exits"] = exits
+                trades = result["trades"]
+                details[rule + "_repeat_stop"] = int(any(
+                    a["reason"] == b["reason"] == "SL" for a, b in zip(trades, trades[1:])
+                ))
+                details[rule + "_breadth_skips"] = result["recovery_skips"]
+                bought = {t["symbol"] for t in trades}
+                leaders = result["leaders"]
+                details["closing_top10"] = " ".join(leaders)
+                details[rule + "_top5_bought"] = len(bought.intersection(leaders[:5]))
+                details[rule + "_top10_missed"] = " ".join(s for s in leaders if s not in bought)
     if audit is not None:
         audit.update(details)
     return scores, ""
+
+
+def split_days(archive):
+    days = defaultdict(dict)
+    for symbol, candles in archive.items():
+        for bar in candles:
+            date, clock = bar["timestamp"].split()
+            if clock in INDEX:
+                if symbol not in days[date]:
+                    days[date][symbol] = [None] * 375
+                days[date][symbol][INDEX[clock]] = bar
+    return days
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--complete-only", action="store_true", help="Retrospective full-day universe diagnostic")
     study = parser.add_mutually_exclusive_group()
+    study.add_argument("--retention", action="store_true", help="Compare the previous exit rules")
     study.add_argument("--confirmation", action="store_true", help="Historical comparison of breakout confirmation")
     study.add_argument("--rising", action="store_true", help="Historical comparison of the original rising rule")
     study.add_argument("--exits", action="store_true", help="Historical comparison of alternative exits")
@@ -187,19 +218,14 @@ def main():
         rules, name = EXIT_STUDY, "exits.csv"
     elif args.confirmation:
         rules, name = ("rising", "confirmed"), "confirmation.csv"
+    elif args.retention:
+        rules, name = ("confirmed", "retention"), "retention.csv"
     else:
-        rules, name = RULES, "retention.csv"
+        rules, name = RULES, "recovery.csv"
     if ranked.ENABLE_SHORT_ORL or ranked.ENABLE_TOP_LOSER or ranked.ENABLE_VREV_THRUST:
         raise SystemExit("Comparison supports the default long-only strategy.")
     archive = load_hdfc_backtest_data()
-    days = defaultdict(dict)
-    for symbol, candles in archive.items():
-        for bar in candles:
-            date, clock = bar["timestamp"].split()
-            if clock in INDEX:
-                if symbol not in days[date]:
-                    days[date][symbol] = [None] * 375
-                days[date][symbol][INDEX[clock]] = bar
+    days = split_days(archive)
     dates = sorted(days)
     if len(dates) < 2:
         raise SystemExit("Record at least two sessions first.")
@@ -211,7 +237,8 @@ def main():
     with output.open("w", newline="", encoding="utf-8") as file:
         labels = [f"{r}_{b}bps" for b in (5, 10) for r in rules]
         suffixes = ("_trades", "_early_stops", "_early_stop_net", "_peak_1pct", "_loss_after_1pct", "_stall_exits")
-        audit_labels = [r + suffix for r in rules for suffix in suffixes]
+        suffixes += ("_repeat_stop", "_breadth_skips", "_top5_bought", "_top10_missed")
+        audit_labels = ["closing_top10"] + [r + suffix for r in rules for suffix in suffixes]
         writer = csv.DictWriter(file, fieldnames=["date", "prior_session", "excluded"] + labels + audit_labels)
         writer.writeheader()
         for prior, date in zip(dates, dates[1:]):

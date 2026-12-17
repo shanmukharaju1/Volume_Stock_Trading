@@ -1,5 +1,6 @@
 """Offline-only checks for the paper strategy, replay and broker boundaries."""
 import asyncio
+import csv
 import io
 import json
 import sys
@@ -37,6 +38,47 @@ class PaperTests(unittest.TestCase):
         for module in (stream, history, paper_trader):
             stack.enter_context(patch.object(module, "now_ist", lambda: self.now))
         stack.enter_context(patch("requests.sessions.Session.request", side_effect=AssertionError("network")))
+
+    def test_order_costs_match_replay(self):
+        trader, pos = self.open_breakout()
+        trader.update_price("ABC", 108, "2026-12-17 10:03:00", False)
+        trade, = trader.closed_trades
+        cost = paper_trader.simulated_fees(pos.entry_price, trade["exit_price"], trade["qty"])
+        self.assertAlmostEqual(trade["gross_pnl"] - trade["net_pnl"], cost)
+        self.assertGreater(cost, 40)
+        self.assertAlmostEqual(paper_trader.PAPER_COSTS.order_cost("BUY", 100), 23.6066226)
+
+    def test_recovery_guard_survives_restart(self):
+        trader, pos = self.open_breakout()
+        trader.update_price("ABC", 98, "2026-12-17 10:01:00", False)
+        restored = stream.make_trader(self.root)
+        self.assertEqual(restored.sl_today, 1)
+        for breadth in (None, .3499, float("nan")):
+            self.assertFalse(stream.recovery_allows_entry(restored.sl_today, breadth))
+        self.assertTrue(stream.recovery_allows_entry(restored.sl_today, .35))
+        self.assertTrue(stream.recovery_allows_entry(0, .23))
+
+    def test_close_report_includes_stale_and_unmapped_prices(self):
+        now = self.now.replace(hour=15, minute=29)
+        names = ["A", "B", "C", "D"]
+        stream.save_gainer_review(self.root, names, {"A": 100, "B": 100, "C": 100},
+                                  {"A": 102, "B": 106, "C": 110, "D": 200},
+                                  {"A": now, "B": now, "C": self.now, "D": now}, {"A"}, "2026-12-17")
+        with (self.root / "gainers.csv").open(newline="") as file:
+            rows = list(csv.DictReader(file))
+        self.assertEqual([r["symbol"] for r in rows], ["B", "A", "C", "D"])
+        self.assertEqual([r["rank"] for r in rows], ["1", "2", "", ""])
+        self.assertEqual([r["traded"] for r in rows], ["0", "1", "0", "0"])
+
+    def test_resolver_rejects_ambiguous_or_missing_equities(self):
+        from token_resolver import resolve_universe
+        def row(name, token, **extra):
+            return dict(dict(exchange="NSE", instrument_segment="EQUITY", symbol_name=name,
+                             exch_security_id=token, close_price="100", lot_size="1"), **extra)
+        rows = [row("A", "1"), row("B", "2"), row("B", "3"), row("C", "4", exchange="BSE"),
+                row("D", "5", close_price="0"), row("E", "6"), row("F", "6")]
+        self.assertEqual(resolve_universe("ABCDEF", rows, {}), {"A": "1"})
+        self.assertEqual(resolve_universe("ABCDEF", rows, {"B": "2"}), {"A": "1", "B": "2"})
 
     def test_check_and_halt(self):
         stream.check()
@@ -349,6 +391,12 @@ class RankTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_late_capture_excluded_from_full_session_replay(self):
+        bars = [dict(volume=1)] * 375
+        scores, issue = replay.compare_day({"ABC": bars}, {"ABC": [None] + bars[1:]}, "2026-12-17")
+        self.assertEqual(scores, {})
+        self.assertIn("opening bars", issue)
+
     def test_sizing_comparison_preserves_exit(self):
         stamp = "2026-12-17 10:00:00"
         signal = stream.SpikeAlert("ABC", stamp, 100, 1000, 250, 4, 4, True, "TOP GAINER SURGE")
@@ -391,13 +439,13 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(simulate()[1::2], (98, "SL"))
 
     def test_retention_audit_counts_losses_after_fees(self):
-        trades = [dict(peak_price=peak, buy_price=100, qty=10, pnl=pnl, reason=reason)
+        trades = [dict(peak_price=peak, buy_price=100, qty=10, pnl=pnl, fee=1.5, reason=reason)
                   for peak, pnl, reason in [(101, 1, "STALL_60M"), (100.9, -8, "SL"), (102, 4, "BE")]]
         self.assertEqual(replay.retention_stats(trades), (2, 1, 1))
 
     def test_first_five_bars_only(self):
         trades = [dict(reason=reason, buy_ts="2026-12-17 09:59:00", exit_ts="2026-12-17 " + stamp,
-                       buy_price=100, qty=10, pnl=-10)
+                       buy_price=100, qty=10, pnl=-10, fee=1.54)
                   for stamp, reason in [("09:59:00", "SL"), ("10:03:00", "SL"),
                                         ("10:04:00", "SL"), ("10:00:00", "EOD")]]
         self.assertEqual(replay.early_stop_stats(trades), (2, -23.08))

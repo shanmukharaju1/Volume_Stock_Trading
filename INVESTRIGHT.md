@@ -24,8 +24,9 @@ rule below before rounding down to whole shares. Remaining risk can
 further limit size. Unfilled signals do not count as trades. A restart
 restores the count.
 The INR 2,000 gross loss trigger can be exceeded by costs and price jumps.
-The trial uses dynamic exits, a 0.1542% cost allowance on buy value and
-0.05% slippage per side. Short, catalyst and staircase trades are off.
+The paper bot and replays assume INR 20 per filled order, plus the
+project's existing estimates for taxes and exchange charges. The default
+slippage is 0.05% per side. These estimates can differ from a contract note. Short, catalyst and staircase trades are off.
 Running without arguments and using `--paper` both start the same paper
 strategy. Older commands with `--paper --rising` still work. Upgrading
 mid-session preserves the day's state and limits and marks a restored
@@ -40,6 +41,67 @@ a close on the first quote from 15:29. Flag any interrupted session or
 EOD_1530_FALLBACK price as unreliable. Same-day restart restores paper
 positions and limits from state.json. Missed prices cannot be recovered.
 The session ends at 15:30 and never starts another day automatically.
+
+## Universe coverage and entries after a stop
+
+The supplied map has 749 unique exchange IDs for the 750 watchlist names.
+ZOMATO has no exact match in the available InvestRight NSE equity master.
+Run `python stream_tracker.py --check` to see unresolved names. After login,
+`python token_resolver.py` can refresh the mapping from InvestRight. It
+keeps an existing ID when several series match and refuses to replace
+the map with one that would drop an existing symbol. Stocks without a
+usable reference price can still be recorded.
+
+Paper TOP entries use a completed leaderboard snapshot. All ranked
+candidates are considered subject to the existing one-position limit.
+After a hard stop, the next entry needs at least 35% of the observed
+stocks above their reference closes on the completed signal minute.
+If the snapshot covers less than 80% of subscriptions, wait for a new
+qualifying signal. The normal entry rules and two-stop halt still apply.
+This runs automatically in `--paper`. There is no live order routing.
+
+After the close, review `logs/paper_YYYY-MM-DD/gainers.csv`. It includes
+every subscribed symbol and whether it was traded. Only positive moves
+with a reference and an observed 15:29 quote receive a rank. The last
+quote is an estimate of the close. This list includes less liquid stocks.
+
+After two consecutive recorded sessions, run `python compare_exits.py`
+for `logs/recovery.csv`. It compares the previous strategy (retention)
+and the new one (recovery) with the same fees and slippage. Review
+`excluded`, `prior_session`, `closing_top10`, `recovery_top10_missed` and
+`recovery_repeat_stop`. Replay ranks use only eligible names with at least
+INR 1 crore observed turnover, positive gains and a final minute close.
+Closing ranks are used only for evaluation. An entry can lose money even
+when that stock finishes in the top five. The ranked command now uses
+next-minute entries and the same replay exits. It skips days with
+ambiguous fills. The archive cannot reproduce tick timing or exact live
+breadth. Late starts and partial sessions need separate review.
+
+### Matched replay through 16 December 2026
+
+We tested 30 sessions using the original 742-symbol watchlist. Ten
+sessions came from the legacy archive and 20 from Yahoo research data.
+3 November was excluded for an ambiguous fill. Seven newly mapped names
+are outside this test. Each day starts with INR 100,000. Figures include
+estimated costs at five basis points of slippage per side unless noted.
+
+| Metric | Previous | With recovery check |
+|---|---:|---:|
+| Net INR | 31,523 | 34,814 |
+| Net INR at 10 bps per side | 30,008 | 32,155 |
+| Trades | 51 | 49 |
+| Profitable sessions | 19 | 19 |
+| Sessions with consecutive stops | 6 | 3 |
+| Maximum drawdown at daily closes, INR | 3,433 | 2,193 |
+| Closing top-five names traded across sessions | 19 | 18 |
+
+Only 20 November, 2 December and 16 December changed at 5 bps. All
+three still lost money. At 10 bps the closing drawdown rose slightly
+from INR 3,768 to 3,770. Stopping for the entire day after the first
+loss reduced simulated net to INR 16,855. Broadening entries to the
+top ten also reduced net. These are exploratory comparisons of several
+rules using reused dates. Use fresh InvestRight sessions for validation.
+The older studies below used earlier fee assumptions.
 
 ## Starting paper trading late
 
@@ -84,7 +146,7 @@ INR 100.35 from 11:00 onward. If the first available quote is INR 99.80,
 the simulator uses INR 99.80 before exit slippage. A loss is possible.
 A quote through the hard stop still counts toward the daily stop limit.
 
-After at least two consecutive recorded sessions run `python compare_exits.py`.
+Use `python compare_exits.py --retention` for the older exit comparison.
 It reads the local InvestRight archive and writes `logs/retention.csv`.
 Compare `confirmed` (previous exits) with `retention` (current exits).
 The replay uses peaks from earlier one-minute bars and next-minute entries.

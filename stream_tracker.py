@@ -17,7 +17,8 @@ import websockets
 
 from config import BASE_DIR, API_KEY, get_access_token, now_ist
 from engine import VolumeSpikeDetector, SpikeAlert, breakout_scale
-from paper_trader import PaperTrader, CSV_HEADER, DEFAULT_STATE_FILE, first_top_budget, stalled_breakout_floor
+from paper_trader import (PaperTrader, CSV_HEADER, DEFAULT_STATE_FILE, first_top_budget,
+                          stalled_breakout_floor, PAPER_COSTS, recovery_allows_entry, RECOVERY_BREADTH)
 from historical_loader import preload_intraday_history, append_live_bars, flush_hdfc_cache
 from candles import CandleBuilder
 from rising_leaders import ClosedLeaderboard
@@ -254,15 +255,6 @@ def make_tracker(paper_type=PaperTrader, **journal):
         )
 
 
-class TrialCosts:
-    """Single round-trip fee allowance on purchase amount plus slippage per side."""
-    slippage_bps = 5.0
-
-    @staticmethod
-    def order_cost(side, turnover):
-        return turnover * 0.001542 if side == "BUY" else 0.0
-
-
 class SessionTrader(PaperTrader):
     def _entry_budget(self, alert, slot):
         return first_top_budget(slot, alert.direction, self.trades_today) * alert.confirmation_scale
@@ -330,6 +322,27 @@ def record_rising_entry(directory, alert, position):
           f" | breadth {ranks.breadth:.1%}", flush=True)
 
 
+def save_gainer_review(directory, symbols, references, prices, last_seen, traded, session):
+    """Review all subscriptions after the close without using closing ranks for entries."""
+    rows = []
+    for symbol in symbols:
+        ref, price = references.get(symbol, 0), prices.get(symbol, 0)
+        seen = last_seen.get(symbol)
+        fresh = seen and seen.strftime("%Y-%m-%d %H:%M") == session + " 15:29"
+        gain = 100 * (price / ref - 1) if ref > 0 and price > 0 and fresh else None
+        rows.append((symbol, gain, seen, ref, price))
+    rows.sort(key=lambda row: (row[1] is None, -(row[1] or 0), row[0]))
+    path = directory / "gainers.csv"
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["rank", "symbol", "gain_pct", "traded", "previous_close", "last_price", "last_quote_ist"])
+        for i, (symbol, gain, seen, ref, price) in enumerate(rows, 1):
+            writer.writerow([i if gain is not None and gain > 0 else "", symbol,
+                             round(gain, 3) if gain is not None else "", int(symbol in traded),
+                             ref or "", price or "", seen.isoformat() if seen else ""])
+    print(f"[PAPER] End-of-day watchlist saved to {path}", flush=True)
+
+
 def make_trader(directory):
     directory.mkdir(exist_ok=True,parents=True)
     journal = directory / "trades.csv"
@@ -343,7 +356,7 @@ def make_trader(directory):
     if LIVE_MODE:
         raise RuntimeError("Paper sessions cannot initialize a broker.")
     return make_tracker(SessionTrader, log_file=journal, state_file=directory / "state.json",
-                        cost_model=TrialCosts())
+                        cost_model=PAPER_COSTS)
 
 
 TOKEN_MAP_FILE = BASE_DIR / "token_map.json"
@@ -388,6 +401,14 @@ def load_token_map():
     with open(TOKEN_MAP_FILE, "r", encoding="utf-8") as f:
         sym_to_tok = json.load(f)
     tok_to_sym = {str(tok): sym for sym, tok in sym_to_tok.items()}
+    if len(tok_to_sym) != len(sym_to_tok) or any(not t.isdecimal() or int(t) <= 0 for t in tok_to_sym):
+        raise SystemExit("Invalid or duplicate exchange tokens. Check token_resolver.py.")
+    universe = BASE_DIR / "nifty_total_market_750.csv"
+    if universe.exists():
+        with universe.open(encoding="utf-8-sig", newline="") as file:
+            names = {row["Symbol"].strip().upper() for row in csv.DictReader(file) if row.get("Symbol")}
+        missing = sorted(names - sym_to_tok.keys())
+        print(f"[*] Watchlist mapped {len(names)-len(missing)}/{len(names)} | unresolved: {', '.join(missing) or 'none'}")
     return sym_to_tok, tok_to_sym
 
 
@@ -688,6 +709,9 @@ async def stream_and_track():
             if _w_br < breadth_state["min_today"]:
                 breadth_state["min_today"] = _w_br
     if not RECORD_ONLY:
+        missing_refs = sorted(set(symbols_list) - {s for s, price in prev_close_map.items() if price > 0})
+        if missing_refs:
+            print(f"[!] Recording only for {len(missing_refs)} symbols without a reference: {', '.join(missing_refs[:20])}")
         print(f"[*] Engine warmed up ({len(prev_close_map)} stocks with prev_close). Ready for pre-open & live evaluation.")
 
     ws_url = f"{WS_BASE}?api_key={API_KEY}&token={token}"
@@ -1054,9 +1078,7 @@ async def stream_and_track():
                     )
                     cand_t.is_top_gainer = True
                     cand_t.trigger_stamp = bar["timestamp"]
-                    cand_t.ranked_at_sig = leaderboard is None or any(
-                        name == symbol for name, _, _ in get_live_top_gainers(TOP_GAINER_MAX_RANK)
-                    )
+                    cand_t.ranked_at_sig = leaderboard is None
                     cand_t.atr_pct = atr_pct_map.get(symbol, 1.0)
                     if CONFIRM_1BAR:
                         pending_confirmations[(symbol, "TOP")] = {
@@ -1310,6 +1332,13 @@ async def stream_and_track():
         )
         eligible = []
         for sc_a, al_a in scored_alerts:
+            if PAPER_SESSION and trader.sl_today:
+                # The confirmed minute is frozen for the whole universe, regardless of socket order.
+                breadth = leaderboard.breadth.get(al_a.timestamp)
+                if not recovery_allows_entry(trader.sl_today, breadth):
+                    status = f"{breadth:.1%} green" if breadth is not None else "incomplete coverage"
+                    print(f"[PAPER] Skipped {al_a.symbol} after stop. {status}, need {RECOVERY_BREADTH:.0%} green.")
+                    continue
             if getattr(al_a, "is_top_loser", False):
                 if not ENABLE_TOP_LOSER or now_t.time() > dtime(13, 33) or al_a.symbol in top_loser_fired:
                     continue
@@ -1367,8 +1396,11 @@ async def stream_and_track():
                     if not (std_sec_ok or cushioned_weak_brd):
                         continue
                     al_a.is_exc = (not std_sec_ok) and cushioned_weak_brd
+                if leaderboard is not None:
+                    rank = leaderboard.ranks.get(al_a.trigger_stamp, {}).get(al_a.symbol)
+                    al_a.ranked_at_sig = rank is not None and rank <= TOP_GAINER_MAX_RANK
                 if not getattr(al_a, "ranked_at_sig", False):
-                    # Ordinary TOP signals already passed the original snapshot check.
+                    # Use completed snapshots for both TOP entry paths.
                     # Only the first entry can use completed ranks 6 through 15.
                     if leaderboard is None:
                         continue
@@ -1489,6 +1521,9 @@ async def stream_and_track():
                     if RECORD_ONLY or PAPER_SESSION:
                         from historical_loader import report_coverage
                         report_coverage(symbols_list, today_str)
+                        if PAPER_SESSION:
+                            save_gainer_review(trader.log_file.parent, symbols_list, prev_close_map,
+                                               last_ltp, last_seen, trader.traded_syms_today, today_str)
                         return
                 if RECORD_ONLY:
                     if t >= MARKET_CLOSE:
@@ -1867,7 +1902,7 @@ def main():
         except sqlite3.OperationalError:
             raise SystemExit("This paper session is already running.") from None
         mode_path = directory / "paper_mode.txt"
-        mode = "rising-confirmed-retention"
+        mode = "rising-confirmed-recovery"
         previous_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "baseline"
         if (directory / "state.json").exists() and previous_mode != mode:
             print(f"[!] Restoring earlier {previous_mode} state and limits. Mark today as a mixed session.")

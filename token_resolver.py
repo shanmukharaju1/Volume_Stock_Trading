@@ -1,89 +1,61 @@
+"""Resolve the watchlist against the InvestRight NSE equity master."""
 import json
+import math
+from collections import defaultdict
 from pathlib import Path
-import pandas as pd
-from universe import get_market_universe
 
-BASE_DIR = Path(__file__).resolve().parent
-TOKEN_MAP_FILE = BASE_DIR / "token_map.json"
-INSTRUMENTS_URL = "https://api.kite.trade/instruments"
+from historical_loader import _load_hdfc_master_rows
+
+TOKEN_MAP_FILE = Path(__file__).with_name("token_map.json")
 
 
-def build_token_map(refresh: bool = False) -> dict[str, str]:
-    """
-    Downloads the daily NSE instrument master and maps the 250 Large & Midcap
-    stocks to their official exchange tokens used by HDFC Securities.
-    """
-    if not refresh and TOKEN_MAP_FILE.exists():
+def resolve_universe(symbols, rows, existing):
+    """Match exact names. A saved token can disambiguate multiple NSE series."""
+    candidates = defaultdict(set)
+    owners = defaultdict(set)
+    for row in rows:
+        if row.get("exchange", "").strip() != "NSE" or row.get("instrument_segment", "").strip() != "EQUITY":
+            continue
+        name = (row.get("symbol_name") or "").strip().upper()
+        token = (row.get("exch_security_id") or "").strip()
         try:
-            with open(TOKEN_MAP_FILE, "r", encoding="utf-8") as f:
-                token_map = json.load(f)
-                if len(token_map) >= 200:
-                    print(f"[+] Loaded {len(token_map)} resolved tokens from local token_map.json.")
-                    return token_map
-        except Exception:
-            pass
+            close = float(row.get("close_price") or 0)
+            lot = float(row.get("lot_size") or 0)
+        except ValueError:
+            continue
+        if not name or not token.isdecimal() or int(token) <= 0 or lot != 1 or not (math.isfinite(close) and close > 0):
+            continue
+        candidates[name].add(token)
+        owners[token].add(name)
+    result = {}
+    for symbol in sorted(set(symbols)):
+        choices = {t for t in candidates[symbol] if len(owners[t]) == 1}
+        prior = str(existing.get(symbol, ""))
+        if prior in choices:
+            result[symbol] = prior
+        elif len(choices) == 1:
+            result[symbol] = next(iter(choices))
+    return result
 
-    print("[*] Fetching NSE Master Instrument Directory from public registry...")
-    universe_symbols = set(get_market_universe())
-    token_map = {}
 
-    try:
-        # Load registry directly via pandas
-        df = pd.read_csv(INSTRUMENTS_URL)
-
-        # Filter strictly for NSE Cash Equities
-        nse_eq = df[(df["exchange"] == "NSE") & (df["instrument_type"] == "EQ")]
-
-        # Match symbols in our 250 Large + Midcap universe
-        matched = nse_eq[nse_eq["tradingsymbol"].isin(universe_symbols)]
-
-        for _, row in matched.iterrows():
-            sym = str(row["tradingsymbol"]).strip().upper()
-            tok = str(int(row["exchange_token"])).strip()
-            token_map[sym] = tok
-
-        print(f"[+] Successfully mapped {len(token_map)} of {len(universe_symbols)} universe symbols.")
-        unmatched = sorted(universe_symbols - set(token_map))
-        if unmatched:
-            print(f"[!] {len(unmatched)} universe symbols had no NSE token (renamed/delisted?): "
-                  f"{', '.join(unmatched[:20])}{' ...' if len(unmatched) > 20 else ''}")
-
-    except Exception as e:
-        print(f"[-] Automated master download failed: {e}")
-
-    # Fallback to ensure core liquid names are preserved
-    core_fallbacks = {
-        "RELIANCE": "2885",
-        "TCS": "11536",
-        "INFY": "1594",
-        "HDFCBANK": "1333",
-        "ICICIBANK": "4963",
-        "SBIN": "3045",
-        "BHARTIARTL": "10604",
-        "LT": "11483",
-        "ITC": "1660",
-        "KOTAKBANK": "1922",
-        "AXISBANK": "5900",
-        "TITAN": "3506",
-        "TRENT": "1964",
-        "DIXON": "21690",
-        "POLYCAB": "9590"
-    }
-    for sym, tok in core_fallbacks.items():
-        if sym not in token_map:
-            token_map[sym] = tok
-
-    # Save to disk
-    with open(TOKEN_MAP_FILE, "w", encoding="utf-8") as f:
-        json.dump(token_map, f, indent=4)
-
-    print(f"[+] Saved complete mapping to {TOKEN_MAP_FILE.name}")
-    return token_map
+def build_token_map(refresh=False):
+    existing = json.loads(TOKEN_MAP_FILE.read_text(encoding="utf-8")) if TOKEN_MAP_FILE.exists() else {}
+    if existing and not refresh:
+        return existing
+    from universe import get_market_universe
+    symbols = set(get_market_universe()) | set(existing)
+    resolved = resolve_universe(symbols, _load_hdfc_master_rows(force_refresh=refresh), existing)
+    missing = sorted(symbols - resolved.keys())
+    if missing:
+        print("[!] Unresolved NSE symbols:", ", ".join(missing))
+    if not resolved or not existing.keys() <= resolved.keys():
+        raise SystemExit("Incomplete master. Existing map preserved. Check unresolved symbols before replacing it.")
+    tmp = TOKEN_MAP_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(resolved, indent=4), encoding="utf-8")
+    tmp.replace(TOKEN_MAP_FILE)
+    print(f"[+] Resolved {len(resolved)}/{len(symbols)} watchlist symbols from InvestRight.")
+    return resolved
 
 
 if __name__ == "__main__":
-    tmap = build_token_map(refresh=True)
-    sample_keys = list(tmap.keys())[:15]
-    print(f"\nSample Token Mappings ({len(tmap)} total):")
-    for k in sample_keys:
-        print(f"  {k:<14} -> {tmap[k]}")
+    build_token_map(refresh=True)
