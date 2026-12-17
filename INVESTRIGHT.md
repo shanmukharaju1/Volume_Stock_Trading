@@ -65,11 +65,26 @@ every subscribed symbol and whether it was traded. Only positive moves
 with a reference and an observed 15:29 quote receive a rank. The last
 quote is an estimate of the close. This list includes less liquid stocks.
 
+## Protecting a profitable day
+
+The default paper strategy is `rising-confirmed-profit`. Once realized
+net profit reaches 0.5% of starting capital (INR 500 on INR 100,000),
+another entry requires at least half the observed stocks above their
+reference closes. The check uses the completed signal or confirmation
+minute with at least 80% coverage. A later signal can qualify if the
+market recovers. The check uses current realized net, ignores open
+profits and does not close positions or guarantee a profitable day.
+The one-hour exit below now activates after a 0.5% rise instead of 1%.
+
 After two consecutive recorded sessions, run `python compare_exits.py`
-for `logs/recovery.csv`. It compares the previous strategy (retention)
-and the new one (recovery) with the same fees and slippage. Review
-`excluded`, `prior_session`, `closing_top10`, `recovery_top10_missed` and
-`recovery_repeat_stop`. Replay ranks use only eligible names with at least
+for `logs/profit.csv`. It compares the prior recovery rules with both
+changes at 5 and 10 basis points of slippage per side. The terminal
+shows profitable, losing and flat dates plus maximum drawdown at daily
+closes. Flat includes no-trade dates. Use `profit_trades` to identify
+those dates at 5 bps. Review `excluded`, `prior_session`, `closing_top10`,
+`profit_top10_missed` and `profit_protected_skips`. The latter counts
+alerts blocked by the new breadth check, not unique missed trades.
+Replay ranks use only eligible names with at least
 INR 1 crore observed turnover, positive gains and a final minute close.
 Closing ranks are used only for evaluation. An entry can lose money even
 when that stock finishes in the top five. The ranked command now uses
@@ -77,13 +92,35 @@ next-minute entries and the same replay exits. It skips days with
 ambiguous fills. The archive cannot reproduce tick timing or exact live
 breadth. Late starts and partial sessions need separate review.
 
-### Matched replay through 16 December 2026
+### Matched replay from 2 November through 16 December 2026
 
 We tested 30 sessions using the original 742-symbol watchlist. Ten
 sessions came from the legacy archive and 20 from Yahoo research data.
 3 November was excluded for an ambiguous fill. Seven newly mapped names
 are outside this test. Each day starts with INR 100,000. Figures include
 estimated costs at five basis points of slippage per side unless noted.
+
+| Metric | Previous recovery rules | Current paper rules |
+|---|---:|---:|
+| Profitable / losing / flat sessions | 19 / 11 / 0 | 21 / 9 / 0 |
+| Net INR | 34,813.83 | 37,753.37 |
+| Maximum drawdown at daily closes, INR | 2,193 | 1,904 |
+| Trades | 49 | 49 |
+| Closing top-five names traded across sessions | 18 | 19 |
+| Profitable sessions at 10 bps per side | 20 | 21 |
+| Net INR at 10 bps per side | 32,154.78 | 35,499.47 |
+| Maximum closing drawdown at 10 bps per side, INR | 3,770 | 2,031 |
+
+At 5 bps, 19 and 25 November changed from losses to gains. Four dates
+improved, three worsened and 23 were unchanged. At 10 bps, 19 November
+still lost money. Both changes were selected after exploring ten variants
+on these same dates. This is an in-sample result. Check the rules on
+fresh, uninterrupted InvestRight paper sessions before drawing conclusions.
+
+### Earlier post-stop comparison
+
+Run `python compare_exits.py --recovery` for `logs/recovery.csv` with
+the earlier 1% peak threshold. The following table uses the same dates.
 
 | Metric | Previous | With recovery check |
 |---|---:|---:|
@@ -136,19 +173,19 @@ position limits still apply. Recording continues after entry cutoffs.
 
 Paper mode automatically applies this exit to TOP (including rising entries)
 and GRADUAL CLIMBER (VOL). The clock starts at the entry minute. From
-60 minutes onward, if the highest observed price was at least 1% above
+60 minutes onward, if the highest observed price was at least 0.5% above
 the simulated entry but below 2%, exit on a quote at or below entry plus
 0.35%. The journal labels this exit `STALL_60M`. Existing protections
 handle peaks of 2% or more. GAP and WASH keep their own rules.
 
-For a 10:00 entry at INR 100 and a high of INR 101.50, the threshold is
+For a 10:00 entry at INR 100 and a high of INR 100.60, the threshold is
 INR 100.35 from 11:00 onward. If the first available quote is INR 99.80,
 the simulator uses INR 99.80 before exit slippage. A loss is possible.
 A quote through the hard stop still counts toward the daily stop limit.
 
 Use `python compare_exits.py --retention` for the older exit comparison.
 It reads the local InvestRight archive and writes `logs/retention.csv`.
-Compare `confirmed` (previous exits) with `retention` (current exits).
+Compare `confirmed` (previous exits) with `retention` (1% peak rule).
 The replay uses peaks from earlier one-minute bars and next-minute entries.
 Paper trading sees individual quotes, so timing and prices can differ.
 At 5 bps per side, `peak_1pct` counts trades reaching +1% before the exit

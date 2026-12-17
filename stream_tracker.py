@@ -18,7 +18,8 @@ import websockets
 from config import BASE_DIR, API_KEY, get_access_token, now_ist
 from engine import VolumeSpikeDetector, SpikeAlert, breakout_scale
 from paper_trader import (PaperTrader, CSV_HEADER, DEFAULT_STATE_FILE, first_top_budget,
-                          stalled_breakout_floor, PAPER_COSTS, recovery_allows_entry, RECOVERY_BREADTH)
+                          stalled_breakout_floor, PAPER_COSTS, recovery_allows_entry, RECOVERY_BREADTH,
+                          profit_allows_entry, PROFIT_BREADTH, STALL_PEAK_FRACTION)
 from historical_loader import preload_intraday_history, append_live_bars, flush_hdfc_cache
 from candles import CandleBuilder
 from rising_leaders import ClosedLeaderboard
@@ -283,10 +284,10 @@ class SessionTrader(PaperTrader):
         if symbol not in self.open_positions or pos.is_short or pos.is_early_gap or pos.is_pm_wash:
             return
         # Persist the first qualifying tick even if a restart precedes the bar close.
-        if (prior_peak < pos.entry_price * 1.01 <= pos.highest_price
+        if (prior_peak < pos.entry_price * (1 + STALL_PEAK_FRACTION) <= pos.highest_price
                 or prior_peak < pos.entry_price * 1.02 <= pos.highest_price):
             self._save_state()
-        if pos.highest_price < pos.entry_price * 1.01:
+        if pos.highest_price < pos.entry_price * (1 + STALL_PEAK_FRACTION):
             return
         # Entry-minute boundaries match the replay even on a delayed first quote.
         start = datetime.fromisoformat(pos.entry_time[:16])
@@ -1332,12 +1333,16 @@ async def stream_and_track():
         )
         eligible = []
         for sc_a, al_a in scored_alerts:
-            if PAPER_SESSION and trader.sl_today:
+            if PAPER_SESSION:
                 # The confirmed minute is frozen for the whole universe, regardless of socket order.
                 breadth = leaderboard.breadth.get(al_a.timestamp)
                 if not recovery_allows_entry(trader.sl_today, breadth):
                     status = f"{breadth:.1%} green" if breadth is not None else "incomplete coverage"
                     print(f"[PAPER] Skipped {al_a.symbol} after stop. {status}, need {RECOVERY_BREADTH:.0%} green.")
+                    continue
+                if not profit_allows_entry(trader.realized_net_today, trader.base_capital, breadth):
+                    status = f"{breadth:.1%} green" if breadth is not None else "incomplete coverage"
+                    print(f"[PAPER] Skipped {al_a.symbol} after profit. {status}, need {PROFIT_BREADTH:.0%} green.")
                     continue
             if getattr(al_a, "is_top_loser", False):
                 if not ENABLE_TOP_LOSER or now_t.time() > dtime(13, 33) or al_a.symbol in top_loser_fired:
@@ -1902,7 +1907,7 @@ def main():
         except sqlite3.OperationalError:
             raise SystemExit("This paper session is already running.") from None
         mode_path = directory / "paper_mode.txt"
-        mode = "rising-confirmed-recovery"
+        mode = "rising-confirmed-profit"
         previous_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "baseline"
         if (directory / "state.json").exists() and previous_mode != mode:
             print(f"[!] Restoring earlier {previous_mode} state and limits. Mark today as a mixed session.")

@@ -8,7 +8,7 @@ from datetime import time as dtime
 
 from config import BASE_DIR
 from engine import SpikeAlert, breakout_scale
-from paper_trader import first_top_budget, stalled_breakout_floor, simulated_fees, recovery_allows_entry
+from paper_trader import first_top_budget, stalled_breakout_floor, simulated_fees, recovery_allows_entry, profit_allows_entry
 from rising_leaders import rising_signal
 from historical_loader import report_coverage, load_hdfc_backtest_data
 from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
@@ -189,7 +189,9 @@ def _get_bt_catalyst_engine(universe_syms) -> CatalystEngine:
 
 def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool = True, symbol_filter: str | None = None, day_equity: float = BASE_CAPITAL, *, replay=None):
     t0 = time.time()
-    recovery = replay is None or replay.rule == "recovery"
+    profit_guard = replay is None or replay.rule == "profit"
+    profit_skips = 0
+    recovery = profit_guard or replay.rule == "recovery"
     current_strategy = recovery or replay.rule in ("confirmed", "retention")
     recovery_skips = 0
     active_eq = float(day_equity) if COMPOUND_EQUITY else BASE_CAPITAL
@@ -977,6 +979,11 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             elif recovery and not recovery_allows_entry(sl_count, b_ratio_cur if b_tot_cur else None):
                 recovery_skips += 1
                 action = f"  --> [SKIPPED: Market breadth after stop {b_ratio_cur:.1%}]"
+            elif profit_guard and not profit_allows_entry(
+                    realized_net_today, active_eq,
+                    b_ratio_cur if b_tot_cur and b_tot_cur >= .80 * len(historical_data) else None):
+                profit_skips += 1
+                action = "  --> [SKIPPED: Insufficient market participation after profit]"
             elif a.symbol not in bought_syms:
                 if a.direction == "TOP GAINER SURGE" and len(bought_trades) > 0:
                     std_sec_ok = (
@@ -1116,6 +1123,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
         "invested": total_invested,
         "fees": total_fees,
         "recovery_skips": recovery_skips,
+        "profit_skips": profit_skips,
         # End-of-day ranks are diagnostic only. Never feed them back into decisions.
         "leaders": [sym for sym, rank in rank_at_ts.get(target_date + " 15:29:00", {}).items() if rank <= 10],
         "pnl": total_pnl,
@@ -1175,7 +1183,7 @@ def main():
 
     def run_session(day, verbose, equity=BASE_CAPITAL):
         history, rows = prepare_session(days.get(previous.get(day), {}), days.get(day, {}))
-        model = Replay(rows, "recovery", 5)
+        model = Replay(rows, "profit", 5)
         if history:
             result = run_ranked_backtest(history, day, verbose=verbose, day_equity=equity, replay=model)
             if not model.problem:

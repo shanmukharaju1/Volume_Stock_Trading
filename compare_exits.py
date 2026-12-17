@@ -7,12 +7,12 @@ from pathlib import Path
 
 import backtest_ranked as ranked
 from historical_loader import load_hdfc_backtest_data
-from paper_trader import first_top_budget, stalled_breakout_floor
+from paper_trader import first_top_budget, stalled_breakout_floor, STALL_PEAK_FRACTION
 
 OPEN = datetime(2000, 1, 1, 9, 15)
 CLOCK = [(OPEN + timedelta(minutes=i)).strftime("%H:%M:00") for i in range(375)]
 INDEX = {t: i for i, t in enumerate(CLOCK)}
-RULES = ("retention", "recovery")
+RULES = ("recovery", "profit")
 EXIT_STUDY = ("dynamic", "half_first_top", "top5m", "all5m")
 
 
@@ -49,8 +49,9 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
             if gain >= 2.5:
                 stops.append((peak * .988, "wash_trail"))
         else:
-            if rule in ("retention", "recovery"):
-                floor = stalled_breakout_floor(entry, peak, held)
+            if rule in ("retention", "recovery", "profit"):
+                threshold = STALL_PEAK_FRACTION if rule == "profit" else .01
+                floor = stalled_breakout_floor(entry, peak, held, peak_fraction=threshold)
                 if floor:
                     stops.append((floor, "STALL_60M"))
             if gain >= 2:
@@ -104,7 +105,7 @@ class Replay:
         if not 0 < bar["open"] <= ranked.MAX_ENTRY_PRICE:
             return None
         entry = bar["open"] * (1 + self.slip)
-        if self.rule in ("half_first_top", "rising", "confirmed", "retention", "recovery"):
+        if self.rule in ("half_first_top", "rising", "confirmed", "retention", "recovery", "profit"):
             slot = first_top_budget(slot, alert.direction, prior_entries)
         qty = int(slot // entry)
         if qty < 1:
@@ -181,6 +182,7 @@ def compare_day(previous, current, date, complete_only=False, *, rules=RULES, au
                     a["reason"] == b["reason"] == "SL" for a, b in zip(trades, trades[1:])
                 ))
                 details[rule + "_breadth_skips"] = result["recovery_skips"]
+                details[rule + "_protected_skips"] = result["profit_skips"]
                 bought = {t["symbol"] for t in trades}
                 leaders = result["leaders"]
                 details["closing_top10"] = " ".join(leaders)
@@ -203,10 +205,22 @@ def split_days(archive):
     return days
 
 
+def daily_summary(scores):
+    """Summarize matched daily net results, including flat sessions in the denominator."""
+    total = peak = drawdown = 0.0
+    for net in scores:
+        total += net
+        peak = max(peak, total)
+        drawdown = max(drawdown, peak - total)
+    return (sum(x > 0 for x in scores), sum(x < 0 for x in scores),
+            scores.count(0), round(total, 2), round(drawdown, 2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--complete-only", action="store_true", help="Retrospective full-day universe diagnostic")
     study = parser.add_mutually_exclusive_group()
+    study.add_argument("--recovery", action="store_true", help="Historical comparison of post-stop breadth")
     study.add_argument("--retention", action="store_true", help="Compare the previous exit rules")
     study.add_argument("--confirmation", action="store_true", help="Historical comparison of breakout confirmation")
     study.add_argument("--rising", action="store_true", help="Historical comparison of the original rising rule")
@@ -220,8 +234,10 @@ def main():
         rules, name = ("rising", "confirmed"), "confirmation.csv"
     elif args.retention:
         rules, name = ("confirmed", "retention"), "retention.csv"
+    elif args.recovery:
+        rules, name = ("retention", "recovery"), "recovery.csv"
     else:
-        rules, name = RULES, "recovery.csv"
+        rules, name = RULES, "profit.csv"
     if ranked.ENABLE_SHORT_ORL or ranked.ENABLE_TOP_LOSER or ranked.ENABLE_VREV_THRUST:
         raise SystemExit("Comparison supports the default long-only strategy.")
     archive = load_hdfc_backtest_data()
@@ -232,12 +248,12 @@ def main():
     prefix = "complete_" if args.complete_only else ""
     output = Path(__file__).parent / "logs" / (prefix + name)
     output.parent.mkdir(exist_ok=True)
-    totals = defaultdict(float)
+    daily = defaultdict(list)
     count = 0
     with output.open("w", newline="", encoding="utf-8") as file:
         labels = [f"{r}_{b}bps" for b in (5, 10) for r in rules]
         suffixes = ("_trades", "_early_stops", "_early_stop_net", "_peak_1pct", "_loss_after_1pct", "_stall_exits")
-        suffixes += ("_repeat_stop", "_breadth_skips", "_top5_bought", "_top10_missed")
+        suffixes += ("_repeat_stop", "_breadth_skips", "_protected_skips", "_top5_bought", "_top10_missed")
         audit_labels = ["closing_top10"] + [r + suffix for r in rules for suffix in suffixes]
         writer = csv.DictWriter(file, fieldnames=["date", "prior_session", "excluded"] + labels + audit_labels)
         writer.writeheader()
@@ -249,10 +265,12 @@ def main():
             if not issue:
                 count += 1
                 for label, value in scores.items():
-                    totals[label] += value
+                    daily[label].append(value)
     print(f"{count} matched dates | {output}")
-    for label, value in totals.items():
-        print(f"{label:18} INR {value:+,.2f}")
+    for label, scores in daily.items():
+        wins, losses, flat, net, drawdown = daily_summary(scores)
+        print(f"{label:18} INR {net:+,.2f} | {wins} profitable, {losses} losing, {flat} flat "
+              f"| max closing drawdown INR {drawdown:,.2f}")
 
 
 if __name__ == "__main__":

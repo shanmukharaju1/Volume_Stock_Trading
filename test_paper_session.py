@@ -48,6 +48,24 @@ class PaperTests(unittest.TestCase):
         self.assertGreater(cost, 40)
         self.assertAlmostEqual(paper_trader.PAPER_COSTS.order_cost("BUY", 100), 23.6066226)
 
+    def test_profit_guard_survives_restart(self):
+        trader, pos = self.open_breakout()
+        trader.update_price("ABC", 108, "2026-12-17 10:03:00", False)
+        restored = stream.make_trader(self.root)
+        net, capital = restored.realized_net_today, restored.base_capital
+        self.assertGreater(net, 500)
+        for breadth in (None, .4999, float("nan"), 1.01):
+            self.assertFalse(stream.profit_allows_entry(net, capital, breadth))
+        self.assertTrue(stream.profit_allows_entry(net, capital, .50))
+
+    def test_profit_guard_uses_current_net_and_scales_with_capital(self):
+        allows = stream.profit_allows_entry
+        self.assertTrue(allows(499.99, 100000, None))
+        self.assertFalse(allows(500, 100000, .49))
+        self.assertTrue(allows(500, 100000, .50))
+        self.assertFalse(allows(250, 50000, None))
+        self.assertTrue(allows(-1000, 100000, None))
+
     def test_recovery_guard_survives_restart(self):
         trader, pos = self.open_breakout()
         trader.update_price("ABC", 98, "2026-12-17 10:01:00", False)
@@ -118,6 +136,15 @@ class PaperTests(unittest.TestCase):
         pos = trader.evaluate_entry(alert, 100, stamp)
         self.assertIsNotNone(pos)
         return trader, pos
+
+    def test_half_percent_peak_persists_and_waits_for_hour(self):
+        trader, pos = self.open_breakout()
+        trader.update_price("ABC", pos.entry_price * 1.005, "2026-12-17 10:30:00", False)
+        restored = stream.make_trader(self.root)
+        restored.update_price("ABC", 100.25, "2026-12-17 10:59:59", False)
+        self.assertIn("ABC", restored.open_positions)
+        restored.update_price("ABC", 100.25, "2026-12-17 11:00:00", False)
+        self.assertEqual(restored.closed_trades[0]["reason"], "STALL_60M")
 
     def test_stall_exit_after_restart_uses_actual_quote(self):
         trader, pos = self.open_breakout()
@@ -416,10 +443,23 @@ class ReplayTests(unittest.TestCase):
     def test_stall_boundaries(self):
         floor = paper_trader.stalled_breakout_floor
         self.assertEqual(floor(100, 101, 59), 0)
-        self.assertEqual(floor(100, 100.99, 60), 0)
+        self.assertEqual(floor(100, 100.49, 60), 0)
+        self.assertAlmostEqual(floor(100, 100.5, 60), 100.35)
         self.assertAlmostEqual(floor(100, 101, 60), 100.35)
         self.assertAlmostEqual(floor(100, 101.99, 61), 100.35)
         self.assertEqual(floor(100, 102, 60), 0)
+
+    def test_profit_replay_preserves_previous_rule_for_comparison(self):
+        bars = [dict(open=100.5, high=100.6, low=100.2, close=100.4, volume=10) for _ in replay.CLOCK]
+        def simulate(rule):
+            return replay.simulate_exit(bars, 0, 100, 100, .5, 2000, rule, True, 0)
+        self.assertEqual(simulate("recovery")[3], "EOD")
+        self.assertEqual(simulate("profit")[::3], (60, "STALL_60M"))
+        bars[60].update(open=98, low=97)
+        self.assertEqual(simulate("profit")[1::2], (98, "SL"))
+
+    def test_daily_results_count_flats_and_drawdown_from_start(self):
+        self.assertEqual(replay.daily_summary([-50, 0, 100, -30, -40, 20]), (2, 3, 1, 0, 70))
 
     def test_stall_replay_uses_prior_peak_and_handles_gaps(self):
         bars = [dict(open=100.5, high=100.8, low=100.2, close=100.4, volume=10) for _ in replay.CLOCK]

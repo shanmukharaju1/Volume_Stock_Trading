@@ -45,10 +45,19 @@ class CostModel:
 # Paper assumptions only. Both the entry and the exit incur a fixed order fee.
 PAPER_COSTS = CostModel(brokerage_flat=20.0, brokerage_pct=None)
 RECOVERY_BREADTH = 0.35
+PROFIT_BREADTH = 0.50
+PROFIT_PROTECTION_FRACTION = 0.005
+STALL_PEAK_FRACTION = 0.005
 
 
 def simulated_fees(entry, exit_price, qty):
     return PAPER_COSTS.order_cost("BUY", entry * qty) + PAPER_COSTS.order_cost("SELL", exit_price * qty)
+
+
+def profit_allows_entry(realized_net, capital, breadth):
+    """Require broad participation for another entry once net gains reach 0.5%."""
+    return (realized_net < capital * PROFIT_PROTECTION_FRACTION
+            or (breadth is not None and PROFIT_BREADTH <= breadth <= 1.0))
 
 
 def recovery_allows_entry(stop_count, breadth):
@@ -94,9 +103,10 @@ def first_top_budget(slot: float, direction: str, prior_entries: int) -> float:
     return slot * 0.5 if prior_entries == 0 and direction == "TOP GAINER SURGE" else slot
 
 
-def stalled_breakout_floor(entry: float, peak: float, held_minutes: int) -> float:
+def stalled_breakout_floor(entry: float, peak: float, held_minutes: int, *,
+                           peak_fraction: float = STALL_PEAK_FRACTION) -> float:
     """Supplement the existing, stronger 2% peak locks for TOP and VOL only."""
-    if held_minutes >= 60 and entry > 0 and entry * 1.01 <= peak < entry * 1.02:
+    if held_minutes >= 60 and entry > 0 and entry * (1 + peak_fraction) <= peak < entry * 1.02:
         return entry * 1.0035
     return 0.0
 
