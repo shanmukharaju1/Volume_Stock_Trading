@@ -9,7 +9,7 @@ at a time in the existing virtual environment. No separate file download is need
 1. Run `python stream_tracker.py --check` offline to test the symbol mapping,
    journal, paper fills, restart and loss halt.
 2. On a regular trading day around 09:00 IST, run `python auth.py`.
-3. Run `python -u stream_tracker.py --paper` before 09:15 IST. Check for
+3. Run `python -u stream_tracker.py --paper` ideally before 09:15 IST. Check for
    PAPER ONLY, successful subscriptions, increasing quote counts and zero errors.
    Keep the terminal and network active until the close sweep at 15:30 IST.
 4. Review `logs/paper_YYYY-MM-DD/trades.csv` and `python backtest_ranked.py --coverage`.
@@ -33,13 +33,42 @@ older session as mixed. Exclude mixed days from forward comparisons.
 
 The tracker waits two seconds into the next minute. It requires a price
 received in the last minute and a reference close for at least 80% of
-the mapped universe. Candidate symbols need continuous observed minutes
-from 09:15 and a quote from the new minute no more than five seconds old.
-Starting late or losing the feed can mean no entries. The simulator attempts
+the mapped universe. Candidates need a new-minute quote no more than
+five seconds old. When connected for the open, the tracker still checks
+for uninterrupted minutes from 09:15. The simulator attempts
 a close on the first quote from 15:29. Flag any interrupted session or
 EOD_1530_FALLBACK price as unreliable. Same-day restart restores paper
 positions and limits from state.json. Missed prices cannot be recovered.
 The session ends at 15:30 and never starts another day automatically.
+
+## Starting paper trading late
+
+Run the same `python -u stream_tracker.py --paper` command. If the first
+market quote arrives after 09:15:15 IST, the tracker automatically uses
+recent consecutive InvestRight bars. A partial first minute establishes
+the volume baseline. Each setup still needs a qualifying trigger and a
+separate confirmation in the immediately following minute.
+
+| Setup | Completed consecutive minutes through trigger | Trigger cutoff IST |
+|---|---:|---|
+| TOP including rising gainers | 6 | Through 13:30 |
+| VOL gradual climbers | 11 | Before 12:30 |
+| WASH afternoon reversal | 15 | Through 14:25 |
+
+A 10:14 start with no stored bars can use 10:15–10:20 for a TOP signal,
+10:21 for confirmation and a fresh 10:22 quote for a possible entry.
+The heartbeat's TOP history count shows symbols with the six completed
+bars and a reference close. It does not count buy signals. Gaps require
+a fresh continuous window. Restarting preserves saved trades and limits.
+
+The official previous close remains the reference for day gains. If the
+09:15 candle is absent, the first complete observed candle supplies the
+starting price for momentum. The opening gap filter cannot be evaluated
+and no opening gap trade is recreated. Only observed prices, volume and
+ranks contribute to intraday indicators. A late session can differ from
+a full-day replay. Track late fills separately when reviewing results.
+Trading hours, liquidity checks, coverage requirements, exit rules and
+position limits still apply. Recording continues after entry cutoffs.
 
 ## Protecting gains after an hour
 

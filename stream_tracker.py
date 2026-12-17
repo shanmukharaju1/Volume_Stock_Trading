@@ -356,6 +356,31 @@ MARKET_CLOSE = dtime(15, 30)
 
 MAX_PER_SOCKET = 250
 
+OPEN_MINUTE = MARKET_OPEN.hour * 60 + MARKET_OPEN.minute
+LATE_WINDOWS = {
+    "TOP GAINER SURGE": 6,
+    "GRADUAL CLIMBER": TREND_WINDOW + 1,
+    "PM WASHOUT RECLAIM": 15,
+}
+
+
+def minute_number(t):
+    return t.hour * 60 + t.minute
+
+
+def has_entry_history(minutes, end, direction, *, late, confirmed=False):
+    """Require a continuous trigger window plus its confirmation on a late start."""
+    if direction == "OPENING GAP SURGE":
+        return end == OPEN_MINUTE and OPEN_MINUTE in minutes
+    if not OPEN_MINUTE <= end < minute_number(MARKET_CLOSE) or direction not in LATE_WINDOWS:
+        return False
+    if not late:
+        return len(minutes) >= end - OPEN_MINUTE + 1 and all(m in minutes for m in range(OPEN_MINUTE, end + 1))
+    required = LATE_WINDOWS[direction] + int(confirmed)
+    start = end - required + 1
+    return start >= OPEN_MINUTE and all(m in minutes for m in range(start, end + 1))
+
+
 
 def load_token_map():
     if not TOKEN_MAP_FILE.exists():
@@ -551,6 +576,8 @@ async def stream_and_track():
         print("[!] No HDFC reference prices. Recording will continue. Entries require a previous close.")
     last_seen = {}
     seen_minutes = {}
+    # Use the first market quote, since even an on-time launch can connect late.
+    late_session = None
     leaderboard = ClosedLeaderboard(symbols_list) if PAPER_SESSION else None
 
     k5 = 2.0 / (5.0 + 1.0)
@@ -584,15 +611,15 @@ async def stream_and_track():
         turn_windows[sym] = deque(maxlen=TREND_WINDOW)
 
         for b in today_bars:
-            seen_minutes.setdefault(sym,set()).add(b["timestamp"][11:16])
             c_val = float(b.get("close", 0.0))
             o_val = float(b.get("open", c_val))
             h_val = float(b.get("high", c_val))
             l_val = float(b.get("low", c_val))
             b_vol = int(b.get("volume", 0))
             b_t = _parse_bar_time(str(b.get("timestamp", "")))
-            if c_val <= 0:
+            if c_val <= 0 or o_val <= 0 or b_t is None:
                 continue
+            seen_minutes.setdefault(sym, set()).add(minute_number(b_t))
 
             if sym not in open_price_map and o_val > 0:
                 open_price_map[sym] = o_val
@@ -740,7 +767,6 @@ async def stream_and_track():
             turnover = close_p * vol
 
             if PAPER_SESSION:
-                seen_minutes.setdefault(symbol,set()).add(bar["timestamp"][11:16])
                 # A completed close can arrive after the next tick. Count the bar,
                 # but never execute an exit at an older quote.
                 position = trader.open_positions.get(symbol)
@@ -760,6 +786,12 @@ async def stream_and_track():
             t_obj = _parse_bar_time(bar.get("timestamp", ""))
             if not t_obj or prev_close <= 0 or close_p <= 0 or open_p <= 0:
                 continue
+            minute = minute_number(t_obj)
+            minutes = seen_minutes.setdefault(symbol, set())
+            if late_session and not minutes:
+                # The initial partial quote is a volume baseline, not an opening price.
+                open_price_map[symbol] = open_p
+            minutes.add(minute)
             if stair_tracker is not None:
                 _st_cand = stair_tracker.update_1m_bar(symbol, bar["timestamp"], open_p, high_p, low_p, close_p, vol, prev_close)
                 if _st_cand is not None:
@@ -876,6 +908,7 @@ async def stream_and_track():
                 and not ws_l["fired"]
                 and WASH_START <= t_obj <= WASH_CUTOFF
                 and len(ws_l["lh"]) == 15
+                and has_entry_history(minutes, minute, "PM WASHOUT RECLAIM", late=late_session)
             ):
                 min_dg_w = ((ws_l["run_l"] - prev_close) / prev_close) * 100.0
                 dg_w = ((close_p - prev_close) / prev_close) * 100.0
@@ -981,6 +1014,7 @@ async def stream_and_track():
                 and symbol not in top_gainer_fired
                 and TOP_GAINER_START <= t_obj <= TOP_GAINER_CUTOFF
                 and len(cw) >= 6
+                and has_entry_history(minutes, minute, "TOP GAINER SURGE", late=late_session)
             ):
                 s_open_t = open_price_map.get(symbol, open_p)
                 or_h_t = or_high_map.get(symbol, 0.0)
@@ -990,7 +1024,7 @@ async def stream_and_track():
                 dh_t = ((day_high_map[symbol] - close_p) / day_high_map[symbol] * 100.0) if day_high_map[symbol] > 0 else 0.0
                 cturn_t = cum_turnover_map.get(symbol, 0.0)
                 if (
-                    open_gap_t <= 6.5
+                    (OPEN_MINUTE not in minutes or open_gap_t <= 6.5)
                     and intra_g_t >= TOP_GAINER_MIN_INTRA_GAIN_PCT
                     and 3.0 <= dg_t <= 10.0
                     and close_p > open_p
@@ -1145,6 +1179,8 @@ async def stream_and_track():
             if symbol in triggered_today or not (ENTRY_START <= t_obj < ENTRY_CUTOFF) or len(cw) < TREND_WINDOW + 1:
                 continue
 
+            if not has_entry_history(minutes, minute, "GRADUAL CLIMBER", late=late_session):
+                continue
             day_gain_pct = ((close_p - prev_close) / prev_close) * 100.0
             climb_15m_pct = ((cw[-1] - cw[0]) / cw[0]) * 100.0
             path_len = sum(abs(cw[i] - cw[i - 1]) for i in range(1, len(cw)))
@@ -1158,7 +1194,7 @@ async def stream_and_track():
             s_open = open_price_map.get(symbol, open_p)
 
             if (
-                ((s_open - prev_close) / prev_close) * 100.0 >= MIN_OPENING_GAP_PCT
+                (OPEN_MINUTE not in minutes or ((s_open - prev_close) / prev_close) * 100.0 >= MIN_OPENING_GAP_PCT)
                 and close_p > open_p
                 and close_p > s_open
                 and (((close_p - s_open) / s_open) * 100.0) >= MIN_INTRADAY_GAIN_PCT
@@ -1398,11 +1434,13 @@ async def stream_and_track():
             display_alert(alert)
             if affordable:
                 if PAPER_SESSION:
-                    # Reject old alerts, any missing minute before the signal, or stale quotes.
                     stamp = datetime.fromisoformat(alert.timestamp)
                     elapsed = (now_t.replace(tzinfo=None) - stamp).total_seconds()
-                    expected = stamp.hour*60 + stamp.minute - 555 + 1
-                    if (not 60 <= elapsed < 120 or len(seen_minutes.get(alert.symbol,())) < expected
+                    ready = has_entry_history(
+                        seen_minutes.get(alert.symbol, ()), minute_number(stamp), alert.direction,
+                        late=late_session, confirmed=CONFIRM_1BAR,
+                    )
+                    if (not 60 <= elapsed < 120 or not ready
                             or alert.symbol not in last_seen
                             or last_seen[alert.symbol].replace(tzinfo=None) < stamp + timedelta(minutes=1)
                             or (now_t-last_seen[alert.symbol]).total_seconds() > 5):
@@ -1417,6 +1455,8 @@ async def stream_and_track():
                     is_exc=bool(getattr(alert, "is_exc", False)),
                 )
                 if entered or alert.symbol in getattr(trader, "open_positions", {}):
+                    if entered and late_session:
+                        print(f"[PAPER] Late-start fill {alert.symbol} at {entered.entry_time}", flush=True)
                     if entered and getattr(alert, "rising", None):
                         record_rising_entry(trader.log_file.parent, alert, entered)
                     if getattr(alert, "is_top_gainer", False):
@@ -1561,10 +1601,19 @@ async def stream_and_track():
                     update_min_breadth(now_.time(), _hb_b, _hb_tot)
                     top3_live = get_live_top_gainers(3)
                     top3_str = ", ".join(f"{s}({g:+.1f}%)" for s, g, _ in top3_live) if top3_live else "Warming"
+                    coverage = ""
+                    if late_session:
+                        end = minute_number(t) - 1
+                        ready = sum(
+                            prev_close_map.get(sym, 0) > 0 and
+                            has_entry_history(minutes, end, "TOP GAINER SURGE", late=True)
+                            for sym, minutes in seen_minutes.items()
+                        )
+                        coverage = f" | Late start | TOP history: {ready}/{len(symbols_list)}"
                     print(
                         f"[*] Heartbeat {now_.strftime('%H:%M:%S')} | Quotes: {stats['quotes']:,} "
                         f"| Trades: {trades_done}/{MAX_TRADES_PER_DAY} | Held: {held_str} "
-                        f"| Net realized: ₹{trader.realized_net_today:+,.2f} | MTM: ₹{mtm:+,.2f} | Top3: {top3_str} | Err: {stats['errors']}",
+                        f"| Net realized: ₹{trader.realized_net_today:+,.2f} | MTM: ₹{mtm:+,.2f} | Top3: {top3_str}{coverage} | Err: {stats['errors']}",
                         flush=True,
                     )
             except Exception:
@@ -1576,6 +1625,7 @@ async def stream_and_track():
                     print("\n[-] Housekeeping error:\n" + traceback.format_exc())
 
     def handle_quote(token_id: str, ltp: float, cum_vol: int):
+        nonlocal late_session
         symbol = tok_to_sym.get(token_id)
         if not symbol or not math.isfinite(ltp) or ltp <= 0:
             return
@@ -1596,6 +1646,11 @@ async def stream_and_track():
         if t < PREOPEN_START or t >= MARKET_CLOSE:
             return
 
+        if late_session is None:
+            late_session = minute_number(t) > OPEN_MINUTE or t.second > 15
+            if late_session:
+                print("[PAPER] Late start enabled. TOP needs 6, VOL 11 and WASH 15 consecutive "
+                      "completed minutes, then confirmation. Using observed InvestRight data only.", flush=True)
         last_ltp[symbol] = ltp
         last_seen[symbol] = now_
 
@@ -1820,8 +1875,6 @@ def main():
         mode_path.write_text(mode, encoding="utf-8")
         trader = make_trader(directory)
         print(f"PAPER ONLY | {mode} | journal {trader.log_file} | no real orders",flush=True)
-        if now.time() >= MARKET_OPEN:
-            print("[!] Late start. Entries require continuous observed minutes since 09:15.")
         try:
             asyncio.run(stream_and_track())
         except KeyboardInterrupt:

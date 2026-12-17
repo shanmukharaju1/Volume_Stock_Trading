@@ -221,6 +221,29 @@ class PaperTests(unittest.TestCase):
         record = (self.root / "rising_entries.csv").read_text(encoding="utf-8")
         self.assertIn("DEMO,2026-12-17 09:36:00,2026-12-17 09:37:00,2026-12-17 09:38:02,12,6,6,0.3", record)
 
+    def test_1014_start_can_buy_after_confirmed_breakout(self):
+        # First quote is partial. The next six completed bars end at 10:20.
+        ticks = [(10, 14, 102, 100000), (10, 15, 100, 101000), (10, 15, 102, 250000)]
+        ticks += [(10, 15 + i, 102 + .2 * i, 250000 + i * 10000) for i in range(1, 5)]
+        ticks += [(10, 20, 103.1, 365000), (10, 20, 103.3, 370000),
+                  (10, 21, 103.35, 375000), (10, 21, 103.45, 380000),
+                  (10, 22, 103.50, 385000), (15, 29, 104, 390000)]
+        log = self.simulate(ticks)
+        self.assertEqual(stream.trader.trades_today, 1)
+        self.assertIn("2026-12-17 10:22:02", log)
+        bars = history._load_local_bar_store()["ABC"]
+        self.assertEqual(min(bars), "2026-12-17 10:15:00")
+
+    def test_late_weak_trend_stays_out(self):
+        # Large volume alone is insufficient when the slow EMA is below VWAP.
+        ticks = [(10, 14, 100, 100000)]
+        ticks += [(10, 15 + i, 100 + .2 * i, 120000 + i * 20000) for i in range(5)]
+        ticks += [(10, 20, 103.1, 320000), (10, 20, 103.3, 340000),
+                  (10, 21, 103.35, 350000), (10, 21, 103.45, 360000),
+                  (10, 22, 103.50, 365000)]
+        self.simulate(ticks)
+        self.assertEqual(stream.trader.trades_today, 0)
+
     def test_gap_and_close(self):
         log = self.simulate([(9, 15, 103, 200000), (9, 16, 103.5, 202000), (9, 17, 105.5, 203000), (15, 28, 105.6, 209000), (15, 29, 105.7, 210000)])
         self.assertIn("EOD_1529_EXIT", log)
@@ -247,6 +270,28 @@ class ConfirmationTests(unittest.TestCase):
             self.assertTrue(module.PAPER_SESSION)
             self.assertFalse(module.RECORD_ONLY)
             self.assertFalse(module.LIVE_MODE)
+
+    def test_late_history_windows(self):
+        end = 11 * 60
+        for direction, count in (("TOP GAINER SURGE", 6), ("GRADUAL CLIMBER", 11),
+                                 ("PM WASHOUT RECLAIM", 15)):
+            with self.subTest(direction=direction):
+                minutes = set(range(end - count + 1, end + 1))
+                ready = stream.has_entry_history
+                self.assertTrue(ready(minutes, end, direction, late=True))
+                self.assertFalse(ready(minutes, end, direction, late=False))
+                self.assertFalse(ready(minutes, end, direction, late=True, confirmed=True))
+                minutes.add(end + 1)
+                self.assertTrue(ready(minutes, end + 1, direction, late=True, confirmed=True))
+                minutes.remove(end - 2)
+                minutes.add(555)
+                self.assertFalse(ready(minutes, end + 1, direction, late=True, confirmed=True))
+                minutes.update(range(end + 2, end + count + 3))
+                self.assertTrue(ready(minutes, end + count + 2, direction, late=True, confirmed=True))
+
+    def test_late_cannot_recreate_opening_gap(self):
+        self.assertFalse(stream.has_entry_history({615}, 615, "OPENING GAP SURGE", late=True))
+        self.assertTrue(stream.has_entry_history({555}, 555, "OPENING GAP SURGE", late=False))
 
     def test_breakout_boundaries(self):
         bar = dict(open=99.5, close=100, low=99, high=101, timestamp="2026-12-17 10:01:00")
