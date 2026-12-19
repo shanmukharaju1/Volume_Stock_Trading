@@ -124,6 +124,7 @@ DECAY_ROI_1_PEAK_FRAC = 0.75    # Peak-scaled 60m lock: max(1.2%, 55% of peak ga
 VOL_TOP5_BYPASS_MIN_BREADTH = 0.25  # Allow Top-5 NSE Gainer [VOL] breakouts when breadth >= 25%
 ENABLE_P8_CATALYST = True
 ENABLE_STAIR_SLEEVE = False
+ENABLE_STANDALONE_TOP_SLEEVE = False
 ENABLE_BREADTH_SECTOR_SIZING = True
 BREADTH_SLOPE15_HALF_THRESHOLD = -0.02
 BREADTH_SECTOR_SLOT_MULT = 0.5
@@ -976,6 +977,8 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             if test_rising and a.direction == "TOP GAINER SURGE":
                 early = rising_signal(a.symbol, top_sig_ts_by_sym_ts[(a.symbol, ts)], ts,
                                       rank_at_ts, first_top, b_ratio_cur, len(bought_trades))
+                if not ENABLE_STANDALONE_TOP_SLEEVE and early is None:
+                    continue
             if a.current_price > slot_cap:
                 action = f"  --> [SKIPPED: > ₹{slot_cap:,.0f} slot]"
             elif sl_count >= MAX_SL_PER_DAY or (halted_today):

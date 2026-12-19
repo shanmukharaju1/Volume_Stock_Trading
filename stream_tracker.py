@@ -67,6 +67,7 @@ SHORT_MAX_MARKET_BREADTH_PCT = 0.32
 MAX_SHORT_TRADES_PER_DAY = 2
 SHORT_MIN_SCORE = 150.0
 ENABLE_TOP_GAINER = True
+ENABLE_STANDALONE_TOP_SLEEVE = False
 TOP_GAINER_START = dtime(9, 35)
 TOP_GAINER_MIN_BREADTH_PCT = 0.20
 TOP_GAINER_CUTOFF = dtime(12, 0)
@@ -1454,18 +1455,26 @@ async def stream_and_track():
                     if not (std_sec_ok or cushioned_weak_brd):
                         continue
                     al_a.is_exc = (not std_sec_ok) and cushioned_weak_brd
-                if leaderboard is not None:
-                    rank = leaderboard.ranks.get(al_a.trigger_stamp, {}).get(al_a.symbol)
-                    al_a.ranked_at_sig = rank is not None and rank <= TOP_GAINER_MAX_RANK
-                if not getattr(al_a, "ranked_at_sig", False):
-                    # Use completed snapshots for both TOP entry paths.
-                    # Only the first entry can use completed ranks 6 through 15.
+                if not ENABLE_STANDALONE_TOP_SLEEVE:
                     if leaderboard is None:
                         continue
                     al_a.rising = leaderboard.signal(al_a.symbol, al_a.trigger_stamp, al_a.timestamp,
                                                     trader.trades_today)
                     if al_a.rising is None:
                         continue
+                else:
+                    if leaderboard is not None:
+                        rank = leaderboard.ranks.get(al_a.trigger_stamp, {}).get(al_a.symbol)
+                        al_a.ranked_at_sig = rank is not None and rank <= TOP_GAINER_MAX_RANK
+                    if not getattr(al_a, "ranked_at_sig", False):
+                        # Use completed snapshots for both TOP entry paths.
+                        # Only the first entry can use completed ranks 6 through 15.
+                        if leaderboard is None:
+                            continue
+                        al_a.rising = leaderboard.signal(al_a.symbol, al_a.trigger_stamp, al_a.timestamp,
+                                                        trader.trades_today)
+                        if al_a.rising is None:
+                            continue
                 eligible.append((sc_a, al_a))
             elif getattr(al_a, "is_stair", False):
                 al_a.is_exc = False
