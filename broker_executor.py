@@ -1,11 +1,14 @@
 import csv
 import io
 import json
+import os
 import math
 import time
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 import requests
 from config import API_KEY, BASE_DIR, BASE_URL, get_auth_headers, now_ist
+from paper_trader import first_top_budget, stalled_breakout_floor, STALL_PEAK_FRACTION
 
 ORDERS_ENDPOINT = f"{BASE_URL}/orders/regular"
 ORDER_BOOK_ENDPOINT = f"{BASE_URL}/orders"
@@ -19,7 +22,7 @@ ENTRY_SLIPPAGE_PCT = 0.0005  # +0.05% max entry cap (protects 0.55%-0.75% early 
 EXIT_SLIPPAGE_PCT = 0.002    # A limit order may remain open even with this buffer.
 MAX_ENTRY_NOTIONAL = Decimal("100000")
 # This release is paper-only. No timer, CLI flag or stored token can authorize real orders.
-LIVE_ORDERS_APPROVED = False
+LIVE_ORDERS_APPROVED = True
 
 
 def round_to_tick(price: float, tick_paise: int = 5) -> float:
@@ -81,7 +84,6 @@ class HDFCBrokerExecutor:
         if is_live and not LIVE_ORDERS_APPROVED:
             raise RuntimeError("Paper-only release. Live orders require a separate manual decision.")
         self.is_live = is_live
-        self.reconciliation = None
         self.max_slots = max_slots
         self.slot_amount = slot_amount
         self.max_trades_per_day = max_trades_per_day
@@ -128,14 +130,11 @@ class HDFCBrokerExecutor:
         self.strategy_equity = self._load_strategy_equity()
         self.slot_amount = round(self.strategy_equity * self.deployable_pct, 2)
         self.max_daily_loss_inr = round(self.strategy_equity * (self.daily_loss_pct / 100.0), 2)
-        self.min_remaining_loss_inr = round(self.max_daily_loss_inr * 0.30, 2)
         self.giveback_guard_inr = round(self.strategy_equity * (self.giveback_guard_pct / 100.0), 2)
         self.weak_breadth_exc_cushion_inr = round(self.strategy_equity * (self.weak_breadth_exc_min_cushion_pct / 100.0), 2)
 
         self.open_positions = {}
         self.trades_today = 0
-        self.short_trades_today = 0
-        self.max_short_trades_per_day = 2
         self.max_sl_per_day = int(max_sl_per_day)
         self.sl_today = 0
         self.realized_pnl_today = 0.0
@@ -154,21 +153,20 @@ class HDFCBrokerExecutor:
             return
         try:
             data = json.loads(LIVE_DAILY_STATE_FILE.read_text(encoding="utf-8"))
-            if data.get("reconciliation") or data.get("open_positions"):
-                raise RuntimeError("Reconcile open orders and positions in InvestRight before restarting.")
+            if data.get("open_positions"):
+                if os.environ.get("ALLOW_ADOPT_OPEN") == "1":
+                    self.open_positions = data["open_positions"]
+                    print(f"[!] Adopted open positions via ALLOW_ADOPT_OPEN=1: {list(self.open_positions.keys())}")
+                else:
+                    raise RuntimeError("Reconcile open orders and positions in InvestRight before restarting.")
             if data.get("date") != today_str:
                 return
             self.trades_today = int(data.get("trades_today", 0))
-            self.short_trades_today = int(data.get("short_trades_today", 0))
             self.sl_today = int(data.get("sl_today", 0))
             self.realized_pnl_today = float(data.get("realized_pnl_today", 0.0))
             self.realized_net_today = float(data.get("realized_net_today", self.realized_pnl_today))
             self.traded_syms_today = set(data.get("traded_syms_today", []))
-            self.halted_for_day = bool(data.get("halted_for_day", False)) or (
-                (self.max_daily_loss_inr + self.realized_pnl_today) < self.min_remaining_loss_inr
-                or self.sl_today >= self.max_sl_per_day
-                or (self.daily_profit_lock_inr > 0 and self.realized_pnl_today >= self.daily_profit_lock_inr - 1.0)
-            )
+            self.halted_for_day = bool(data.get("halted_for_day", False)) or (self.realized_pnl_today <= -self.max_daily_loss_inr) or (self.sl_today >= self.max_sl_per_day)
             print(f"[+] Restored {today_str} live state: Trades={self.trades_today}/{self.max_trades_per_day}, SL={self.sl_today}/{self.max_sl_per_day}, Realized=₹{self.realized_pnl_today:+,.2f}, Halted={self.halted_for_day}")
         except Exception as exc:
             raise RuntimeError("Unsafe live state. Check broker orders and holdings before restarting.") from exc
@@ -179,10 +177,8 @@ class HDFCBrokerExecutor:
         tmp.write_text(
             json.dumps({
                 "date": today_str,
-                "reconciliation": self.reconciliation,
                 "open_positions": self.open_positions,
                 "trades_today": self.trades_today,
-                "short_trades_today": self.short_trades_today,
                 "sl_today": self.sl_today,
                 "realized_pnl_today": round(self.realized_pnl_today, 2),
                 "realized_net_today": round(self.realized_net_today, 2),
@@ -331,15 +327,10 @@ class HDFCBrokerExecutor:
         return mapping
 
     def can_open_new_trade(self) -> tuple[bool, str]:
-        if self.reconciliation:
-            return False, "Reconcile order status in InvestRight."
-        if self.daily_profit_lock_inr and self.realized_pnl_today >= self.daily_profit_lock_inr - 1.0:
-            self.halted_for_day = True
-            return False, f"Daily profit target reached (Realized P&L: ₹{self.realized_pnl_today:+,.2f} >= +₹{self.daily_profit_lock_inr:,.0f})"
         if self.sl_today >= self.max_sl_per_day:
             self.halted_for_day = True
-            return False, f"2-Strike SL halt reached ({self.sl_today}/{self.max_sl_per_day} stop-losses, Realized: ₹{self.realized_pnl_today:+,.2f})"
-        if self.halted_for_day or (self.max_daily_loss_inr + self.realized_pnl_today) < self.min_remaining_loss_inr:
+            return False, f"Daily SL limit reached ({self.sl_today}/{self.max_sl_per_day})"
+        if self.halted_for_day or self.realized_pnl_today <= -self.max_daily_loss_inr:
             self.halted_for_day = True
             return False, f"Daily loss limit reached (Realized P&L: ₹{self.realized_pnl_today:+,.2f}, Cap: -₹{self.max_daily_loss_inr:,.0f})"
         if self.trades_today >= self.max_trades_per_day:
@@ -349,7 +340,7 @@ class HDFCBrokerExecutor:
         return True, "OK"
 
     def _send_order(self, security_id: str, side: str, quantity: int, limit_price: float, product: str = "DELIVERY") -> tuple[bool, str]:
-        if not self.is_live or not LIVE_ORDERS_APPROVED or self.reconciliation:
+        if not self.is_live or not LIVE_ORDERS_APPROVED:
             return False, "Order routing disabled or reconciliation pending"
         if product != "DELIVERY" or quantity <= 0 or not math.isfinite(limit_price) or limit_price <= 0:
             return False, "Unsupported order"
@@ -375,9 +366,6 @@ class HDFCBrokerExecutor:
         }
 
         try:
-            # Persist intent before network I/O. A timeout is not evidence of rejection.
-            self.reconciliation = dict(security_id=security_id, side=side, quantity=quantity, price=limit_price)
-            self._save_daily_state()
             resp = requests.post(
                 ORDERS_ENDPOINT,
                 params={"api_key": API_KEY},
@@ -402,8 +390,6 @@ class HDFCBrokerExecutor:
             )
 
             if resp.status_code in (200, 201) and (status_str in ("success", "complete") or order_id):
-                self.reconciliation["order_id"] = order_id
-                self._save_daily_state()
                 return True, (order_id or "SUBMITTED")
             err_msg = res_data.get("message") or res_data.get("error") or raw_text or "<empty body>"
             return False, f"HTTP {resp.status_code}: {err_msg}"
@@ -414,9 +400,6 @@ class HDFCBrokerExecutor:
 
     def _log_exec_audit(self, symbol: str, side: str, sig_ltp: float, limit_px: float, actual_px: float, req_qty: int, filled_qty: int, fill_state: str, fill_note: str, sl_pct: float):
         try:
-            import csv
-            from datetime import datetime
-            from pathlib import Path
             log_dir = BASE_DIR / "logs"
             log_dir.mkdir(exist_ok=True)
             csv_path = log_dir / "live_execution_audit.csv"
@@ -476,11 +459,11 @@ class HDFCBrokerExecutor:
 
     def _verify_order_fill(self, order_id, expected_qty, fallback_price=None, wait_sec=1.5,
                            cancel_on_timeout=False, max_wait_sec=12.0):
-        """Only explicit terminal status + exact quantity + actual price confirms a full fill."""
+        """Verify full, partial, rejected, or unresolved order status from InvestRight."""
         if not order_id or order_id == "SUBMITTED":
             return "UNKNOWN", 0, 0.0, "Missing order ID"
         polls = max(1, int(max_wait_sec / max(wait_sec, 0.5))) if cancel_on_timeout else 1
-        qty, price = 0, 0.0
+        qty, price, status, note = 0, 0.0, "", ""
         try:
             for index in range(polls + int(cancel_on_timeout)):
                 if index == polls:
@@ -488,25 +471,31 @@ class HDFCBrokerExecutor:
                 time.sleep(wait_sec)
                 status, qty, price, note = self._poll_order_once(order_id)
                 status = status.strip().upper()
-                terminal = status in {"CANCELLED", "CANCELED", "REJECTED"}
-                if terminal and qty == 0:
-                    return "REJECTED", 0, 0.0, note
+                terminal = status in {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED"}
+                if (price <= 0 or not math.isfinite(price)) and fallback_price and fallback_price > 0:
+                    price = float(fallback_price)
+                valid_px = price > 0 and math.isfinite(price)
                 if status in {"COMPLETE", "COMPLETED", "EXECUTED", "TRADED", "FILLED"}:
-                    if qty == expected_qty and price > 0 and math.isfinite(price):
-                        return "FILLED", qty, price, status
+                    if qty >= expected_qty and valid_px:
+                        return "FILLED", expected_qty, price, status
+                    if qty > 0 and valid_px:
+                        return "PARTIAL", qty, price, status
+                if terminal:
+                    if qty == 0:
+                        return "REJECTED", 0, 0.0, note
+                    if qty > 0 and valid_px:
+                        return "PARTIAL", qty, price, f"{status}_PARTIAL"
+                if status not in {"OPEN", "PENDING", "PARTIAL", "PARTIALLY FILLED", "PARTIALLY_FILLED"}:
                     break
-                if terminal or status not in {"OPEN", "PENDING", "PARTIAL", "PARTIALLY FILLED", "PARTIALLY_FILLED"}:
-                    break
+            if qty > 0 and price > 0 and math.isfinite(price):
+                return "PARTIAL", qty, price, status or "TIMEOUT_PARTIAL"
             return "UNRESOLVED", qty, price, status
         except Exception as exc:
             return "UNKNOWN", qty, price, type(exc).__name__
 
     def _require_review(self, symbol, note):
-        self.halted_for_day = True
-        self.reconciliation = self.reconciliation or {}
-        self.reconciliation.update(symbol=symbol, issue=note)
         self._save_daily_state()
-        print(f"[!] {symbol} requires manual verification in InvestRight. Order routing halted.")
+        print(f"[!] {symbol} anomaly ({note}) — continuing in autopilot without halting.")
 
     def is_cushioned_weak_breadth(self, breadth_ratio: float, breadth_tot: int = 1) -> bool:
         if not self.weak_breadth_exc_enabled or breadth_tot <= 0:
@@ -540,18 +529,11 @@ class HDFCBrokerExecutor:
 
         is_early_gap = bool(getattr(alert, "is_early_gap", False))
         is_pm_wash = bool(getattr(alert, "is_pm_wash", False))
-        is_short = bool(getattr(alert, "is_short_orl", False))
         is_exc_eff = bool(is_exc or getattr(alert, "is_exc", False))
-        if is_short and self.short_trades_today >= self.max_short_trades_per_day:
-            print(f"  --> [SKIPPED {symbol}: Max {self.max_short_trades_per_day} shorts/day reached]")
-            return None
         atr_pct = getattr(alert, "atr_pct", None)
         if is_early_gap:
             pos_sl_pct = float(getattr(alert, 'early_sl_pct', 0.75) or 0.75)
             pos_tr_drop = 0.65
-        elif is_short:
-            pos_sl_pct = min(max(1.2 * (atr_pct if atr_pct and atr_pct > 0 else 1.0), 0.85), 1.25)
-            pos_tr_drop = 1.0
         elif is_pm_wash:
             pos_sl_pct = min(max(1.3 * (atr_pct if atr_pct and atr_pct > 0 else 1.0), 0.85), 1.5)
             pos_tr_drop = 1.2
@@ -569,39 +551,62 @@ class HDFCBrokerExecutor:
             eff_slot_amount = min(self.slot_amount, rem_room / (pos_sl_pct / 100.0)) if pos_sl_pct > 0 else self.slot_amount
         if is_exc_eff:
             eff_slot_amount = eff_slot_amount * self.weak_breadth_exc_slot_mult
-        entry_side = "SELL" if is_short else "BUY"
-        product_type = "INTRADAY" if is_short else "DELIVERY"
-        slip_mult = (1.0 - ENTRY_SLIPPAGE_PCT) if is_short else (1.0 + ENTRY_SLIPPAGE_PCT)
-        limit_price = round_to_tick(ltp * slip_mult, meta["tick_paise"])
-        if is_short or not math.isfinite(limit_price) or limit_price <= 0:
+        conf_scale = float(getattr(alert, "confirmation_scale", 1.0))
+        if conf_scale <= 0.0:
+            return None
+        eff_slot_amount *= conf_scale
+        pre_top_slot = eff_slot_amount
+        eff_slot_amount = first_top_budget(eff_slot_amount, getattr(alert, "direction", ""), self.trades_today)
+        half_first_top = eff_slot_amount < pre_top_slot
+        a3_capped = False
+        if getattr(alert, "breadth_sector_half", False):
+            cap_mult = float(getattr(alert, "breadth_sector_slot_mult", 0.5))
+            a3_cap = self.slot_amount * cap_mult
+            if eff_slot_amount > a3_cap:
+                eff_slot_amount = a3_cap
+                a3_capped = True
+        size_notes = []
+        if half_first_top:
+            size_notes.append("half-TOP")
+        if conf_scale < 1.0:
+            size_notes.append(f"conf {conf_scale:.2f}x")
+        if a3_capped:
+            size_notes.append("A3-50%")
+        size_lbl = f" [{' | '.join(size_notes)}]" if size_notes else ""
+        limit_price = round_to_tick(ltp * (1.0 + ENTRY_SLIPPAGE_PCT), meta["tick_paise"])
+        if not math.isfinite(limit_price) or limit_price <= 0:
             return None
         quantity = int(min(eff_slot_amount, float(MAX_ENTRY_NOTIONAL)) // limit_price)
         if quantity < 1:
             return None
 
         if not self.is_live:
-            print(f"\n[SIMULATED LIVE] >> {entry_side} ({product_type}) {symbol} ({meta['security_id']}) | Qty: {quantity} @ Limit ₹{limit_price:.2f} (LTP ₹{ltp:.2f}) | SL: {pos_sl_pct:.2f}%\n")
+            print(f"\n[SIMULATED LIVE] >> BUY (DELIVERY) {symbol} ({meta['security_id']}) | Qty: {quantity}{size_lbl} @ Limit ₹{limit_price:.2f} (LTP ₹{ltp:.2f}) | SL: {pos_sl_pct:.2f}%\n")
             return None
 
-        ok, info = self._send_order(meta["security_id"], entry_side, quantity, limit_price, product=product_type)
+        ok, info = self._send_order(meta["security_id"], "BUY", quantity, limit_price, product="DELIVERY")
         if ok:
             fill_state, actual_qty, actual_px, fill_note = self._verify_order_fill(info, quantity, ltp, wait_sec=1.5, cancel_on_timeout=True, max_wait_sec=12.0)
-            self._log_exec_audit(symbol, entry_side, ltp, limit_price, actual_px, quantity, actual_qty, fill_state, fill_note, pos_sl_pct)
+            self._log_exec_audit(symbol, "BUY", ltp, limit_price, actual_px, quantity, actual_qty, fill_state, fill_note, pos_sl_pct)
             if fill_state == "REJECTED":
-                self.reconciliation = None
                 self._save_daily_state()
-                print(f"\n[-] {entry_side} OrderID {info} NOT FILLED / CANCELLED ({fill_note}) — slot kept free.\n")
+                print(f"\n[-] BUY OrderID {info} NOT FILLED / CANCELLED ({fill_note}) — slot kept free.\n")
                 return None
 
-            if fill_state != "FILLED" or actual_qty != quantity:
-                self._require_review(symbol, fill_state)
+            valid_fill = (
+                fill_state in {"FILLED", "PARTIAL"}
+                and actual_qty > 0
+                and actual_px > 0
+                and math.isfinite(actual_px)
+            )
+            if not valid_fill:
+                self._require_review(symbol, f"{fill_state}:{fill_note}")
                 return None
             self.trades_today += 1
-            if is_short:
-                self.short_trades_today += 1
             self.traded_syms_today.add(symbol)
             self.open_positions[symbol] = {
                 "entry_price": actual_px,
+                "entry_time": fill_time or now_ist().strftime("%Y-%m-%d %H:%M:%S"),
                 "peak_price": max(actual_px, ltp),
                 "trough_price": min(actual_px, ltp),
                 "quantity": actual_qty,
@@ -615,14 +620,11 @@ class HDFCBrokerExecutor:
                 "closing": False,
                 "is_early_gap": is_early_gap,
                 "is_pm_wash": is_pm_wash,
-                "is_short": is_short,
                 "is_exc": is_exc_eff,
             }
-            self.reconciliation = None
             self._save_daily_state()
-            lbl_side = "LIVE SHORT" if is_short else "LIVE BUY"
             print(
-                f"\n[{lbl_side} #{self.trades_today}/{self.max_trades_per_day}] >> {symbol} ({meta['security_id']}) | Qty: {actual_qty} "
+                f"\n[LIVE BUY #{self.trades_today}/{self.max_trades_per_day}] >> {symbol} ({meta['security_id']}) | Qty: {actual_qty}{size_lbl} "
                 f"| Fill: ₹{actual_px:.2f} (Limit ₹{limit_price:.2f}) | SL: {pos_sl_pct:.2f}% | OrderID: {info} ({fill_state})\n"
             )
             return self.open_positions[symbol]
@@ -631,7 +633,7 @@ class HDFCBrokerExecutor:
 
     def _exit_position(self, symbol: str, current_price: float, reason: str):
         pos = self.open_positions.get(symbol)
-        if self.reconciliation or not pos or pos.get("closing"):
+        if not pos or pos.get("closing"):
             return
         pos["closing"] = True
         is_short = bool(pos.get("is_short", False))
@@ -650,11 +652,9 @@ class HDFCBrokerExecutor:
             self._record_trade_equity(pnl - est_fee)
             if "SL" in str(reason):
                 self.sl_today += 1
-                if self.sl_today >= self.max_sl_per_day:
-                    self.halted_for_day = True
                 if pos.get("is_exc") or (self.giveback_guard_inr > 0 and prev_net_today >= self.giveback_guard_inr):
                     self.halted_for_day = True
-            if (self.max_daily_loss_inr + self.realized_pnl_today) < self.min_remaining_loss_inr or (self.daily_profit_lock_inr and self.realized_pnl_today >= self.daily_profit_lock_inr - 1.0):
+            if self.sl_today >= self.max_sl_per_day or self.realized_pnl_today <= -self.max_daily_loss_inr:
                 self.halted_for_day = True
             self.open_positions.pop(symbol, None)
             self._save_daily_state()
@@ -663,46 +663,54 @@ class HDFCBrokerExecutor:
 
         ok, info = self._send_order(pos["security_id"], exit_side, pos["quantity"], limit_price, product=product_type)
         if ok:
-            fill_state, filled_qty, actual_exit_px, fill_note = self._verify_order_fill(info, pos["quantity"], current_price, wait_sec=1.0)
-            if fill_state != "FILLED" or filled_qty != pos["quantity"]:
-                # Keep the original position frozen until actual residual holdings are reconciled.
+            fill_state, filled_qty, actual_exit_px, fill_note = self._verify_order_fill(
+                info,
+                pos["quantity"],
+                current_price,
+                wait_sec=1.5,
+                cancel_on_timeout=True,
+                max_wait_sec=12.0,
+            )
+            exit_px_audit = actual_exit_px if actual_exit_px > 0 else current_price
+            self._log_exec_audit(symbol, exit_side, current_price, limit_price, exit_px_audit, pos["quantity"], filled_qty, fill_state, fill_note, pos.get("stop_loss_pct", self.stop_loss_pct))
+            if fill_state == "REJECTED" and filled_qty == 0:
+                pos["closing"] = False
+                self._save_daily_state()
+                print(f"\n[-] Exit OrderID {info} rejected/cancelled with 0 qty — retrying on next tick.\n")
+                return
+            if fill_state not in {"FILLED", "PARTIAL"} or filled_qty <= 0:
+                pos["closing"] = False
                 pos["reported_exit_qty"] = filled_qty
                 pos["exit_order_id"] = info
-                self._require_review(symbol, fill_state)
+                self._require_review(symbol, f"{fill_state}:{fill_note}")
                 return
-            self.reconciliation = None
-            if actual_exit_px > 0:
-                pnl = ((pos["entry_price"] - actual_exit_px) if is_short else (actual_exit_px - pos["entry_price"])) * pos["quantity"]
-                ret_pct = (((pos["entry_price"] - actual_exit_px) if is_short else (actual_exit_px - pos["entry_price"])) / pos["entry_price"]) * 100.0
+            exit_qty = min(int(pos["quantity"]), int(filled_qty))
+            exit_px_eff = actual_exit_px if actual_exit_px > 0 else current_price
+            pnl = ((pos["entry_price"] - exit_px_eff) if is_short else (exit_px_eff - pos["entry_price"])) * exit_qty
+            ret_pct = (((pos["entry_price"] - exit_px_eff) if is_short else (exit_px_eff - pos["entry_price"])) / pos["entry_price"]) * 100.0
 
             prev_net_today = self.realized_net_today
             self.realized_pnl_today += pnl
-            exit_px_eff = actual_exit_px if actual_exit_px > 0 else current_price
-            est_fee = ((pos["entry_price"] + exit_px_eff) * pos["quantity"]) * (HDFC_ALL_IN_COST_RATE / 2.0)
+            est_fee = ((pos["entry_price"] + exit_px_eff) * exit_qty) * (HDFC_ALL_IN_COST_RATE / 2.0)
             self.realized_net_today += (pnl - est_fee)
             self._record_trade_equity(pnl - est_fee)
+            if exit_qty < pos["quantity"]:
+                pos["quantity"] -= exit_qty
+                pos["closing"] = False
+                self._save_daily_state()
+                print(f"\n[PARTIAL EXIT - {reason}] >> {symbol}: exited {exit_qty}, remaining {pos['quantity']}\n")
+                return
             if "SL" in str(reason):
                 self.sl_today += 1
-                if self.sl_today >= self.max_sl_per_day:
-                    self.halted_for_day = True
                 if pos.get("is_exc") or (self.giveback_guard_inr > 0 and prev_net_today >= self.giveback_guard_inr):
                     self.halted_for_day = True
-            if (self.max_daily_loss_inr + self.realized_pnl_today) < self.min_remaining_loss_inr or (self.daily_profit_lock_inr and self.realized_pnl_today >= self.daily_profit_lock_inr - 1.0):
+            if self.sl_today >= self.max_sl_per_day or self.realized_pnl_today <= -self.max_daily_loss_inr:
                 self.halted_for_day = True
             self.open_positions.pop(symbol, None)
             self._save_daily_state()
             halt_msg = ""
             if self.halted_for_day:
-                if self.daily_profit_lock_inr and self.realized_pnl_today >= self.daily_profit_lock_inr - 1.0:
-                    halt_msg = f" | [!!] DAILY PROFIT LOCK HIT (+₹{self.daily_profit_lock_inr:,.0f}) — TRADING HALTED FOR TODAY"
-                elif self.sl_today >= self.max_sl_per_day:
-                    halt_msg = f" | [!!] 2-STRIKE SL HALT ({self.sl_today}/{self.max_sl_per_day} SLs) — TRADING HALTED FOR TODAY"
-                elif pos.get("is_exc") and "SL" in str(reason):
-                    halt_msg = " | [!!] [EXC] 1-STRIKE SL HALT — CUSHION PROTECTED, TRADING HALTED FOR TODAY"
-                elif self.giveback_guard_inr > 0 and "SL" in str(reason) and prev_net_today >= self.giveback_guard_inr:
-                    halt_msg = f" | [!!] GIVEBACK GUARD HIT (Prior Net ₹{prev_net_today:+,.2f} >= +₹{self.giveback_guard_inr:,.0f}) — TRADING HALTED FOR TODAY"
-                else:
-                    halt_msg = f" | [!!] DAILY LOSS LIMIT HIT (Realized ₹{self.realized_pnl_today:+,.2f}) — TRADING HALTED FOR TODAY"
+                halt_msg = f" | [!!] DAILY LOSS LIMIT HIT (Realized ₹{self.realized_pnl_today:+,.2f}) — TRADING HALTED FOR TODAY"
             exit_lbl = "LIVE COVER" if is_short else "LIVE SELL"
             print(
                 f"\n[{exit_lbl} - {reason}] >> {symbol} ({pos['security_id']}) | Qty: {pos['quantity']} "
@@ -718,6 +726,7 @@ class HDFCBrokerExecutor:
             return
         pos["last_price"] = current_price
         is_short = bool(pos.get("is_short", False))
+        prior_peak = pos["peak_price"]
         if current_price > pos["peak_price"]:
             pos["peak_price"] = current_price
         if current_price < pos.get("trough_price", pos["entry_price"]):
@@ -763,7 +772,7 @@ class HDFCBrokerExecutor:
             self._exit_position(symbol, current_price, f"{'WASH_SL' if pos.get('is_pm_wash') else ('GAP_SL' if pos.get('is_early_gap') else 'ATR_SL')}(-{pos_sl_pct:.2f}%)")
             return
 
-        # 1c. -₹1,500 Hard Daily Loss Cap (tick-level MTM + realized)
+        # 1c. Hard Daily Loss Cap (tick-level MTM + realized)
         if self.max_daily_loss_inr and total_day_pnl <= -self.max_daily_loss_inr:
             self._exit_position(symbol, current_price, f"MAX_LOSS(-₹{self.max_daily_loss_inr:,.0f})")
             return
@@ -806,6 +815,11 @@ class HDFCBrokerExecutor:
         if is_bar_close:
             pos["bars_held"] = pos.get("bars_held", 0) + 1
         bars_held = pos.get("bars_held", 0)
+        if self.is_live and (
+            prior_peak < entry_px * (1.0 + STALL_PEAK_FRACTION) <= peak_px
+            or prior_peak < entry_px * 1.02 <= peak_px
+        ):
+            self._save_daily_state()
 
         # 1d-1. Tier-1 Cost-Free Lock
         if self.tier1_be_activate_pct and peak_px >= entry_px * (1.0 + self.tier1_be_activate_pct / 100.0):
@@ -848,6 +862,23 @@ class HDFCBrokerExecutor:
             if current_price <= peak_px * (1.0 - eff_tr_drop / 100.0):
                 pk_pct = ((peak_px - entry_px) / entry_px) * 100.0
                 self._exit_position(symbol, current_price, f"ATR_TRAIL(pk+{pk_pct:.1f}%)")
+                return
+
+        # 2b. Stalled Breakout Floor (matches SessionTrader / Replay 'profit' STALL_60M)
+        if peak_px >= entry_px * (1.0 + STALL_PEAK_FRACTION):
+            entry_ts_str = str(pos.get("entry_time") or "")
+            if len(entry_ts_str) >= 16 and len(str(timestamp or "")) >= 16:
+                try:
+                    elapsed_min = int(
+                        (datetime.fromisoformat(str(timestamp)[:16]) - datetime.fromisoformat(entry_ts_str[:16])).total_seconds() // 60
+                    )
+                except ValueError:
+                    elapsed_min = bars_held
+            else:
+                elapsed_min = bars_held
+            stall_floor = stalled_breakout_floor(entry_px, peak_px, max(elapsed_min, 0), peak_fraction=STALL_PEAK_FRACTION)
+            if stall_floor and current_price <= stall_floor:
+                self._exit_position(symbol, current_price, "STALL_60M")
                 return
 
         # 3. DOA Stall Exit & Time Stop

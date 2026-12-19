@@ -388,7 +388,7 @@ class StairTracker:
             return None
 
         bars_5m = st["bars_5m"]
-        if len(bars_5m) < 12 or not (20.0 <= cl <= 99500.0):
+        if len(bars_5m) < 12 or not (20.0 <= cl <= 75000.0):
             return None
 
         o5, h5, l5, c5, v5 = st["o5"], st["h5"], st["l5"], st["c5"], st["v5"]

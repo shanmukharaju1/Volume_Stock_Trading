@@ -16,7 +16,7 @@ from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
 # ==============================================================================
 #  COMBO A STRATEGY PARAMETERS (SYNCED WITH STREAM_TRACKER / BROKER / PAPER)
 # ==============================================================================
-ENTRY_START = dtime(9, 42)
+ENTRY_START = dtime(9, 45)
 ENTRY_CUTOFF = dtime(12, 30)
 OR_END_TIME = dtime(9, 30)
 
@@ -24,11 +24,12 @@ MAX_SLOTS = 1
 BASE_CAPITAL = 100000.0
 COMPOUND_EQUITY = False
 DEPLOYABLE_CAPITAL_PCT = 0.995
+EXTRA_SLIPPAGE_BPS = 10.0  # extra bps per side on top of base simulated_fees (~15 bps total)
 DAILY_LOSS_PCT = 2.0
 UNTHROTTLED_SLOT = True
 RECYCLE_INTRADAY_PROFIT = False
 SLOT_AMOUNT = BASE_CAPITAL * DEPLOYABLE_CAPITAL_PCT
-MAX_TRADES_PER_DAY = 3
+MAX_TRADES_PER_DAY = 4
 MAX_DAILY_LOSS_INR = BASE_CAPITAL * (DAILY_LOSS_PCT / 100.0)
 MIN_REMAINING_LOSS_INR = MAX_DAILY_LOSS_INR * 0.30
 DAILY_PROFIT_LOCK_INR = 0.0
@@ -63,8 +64,8 @@ SHORT_MIN_SCORE = 150.0
 ENABLE_TOP_GAINER = True
 TOP_GAINER_START = dtime(9, 35)
 TOP_GAINER_MIN_BREADTH_PCT = 0.20
-TOP_GAINER_CUTOFF = dtime(13, 30)
-TOP_GAINER_MAX_RANK = 5
+TOP_GAINER_CUTOFF = dtime(12, 0)
+TOP_GAINER_MAX_RANK = 3
 TOP_GAINER_MIN_TURNOVER_INR = 20000000.0
 TOP_GAINER_MIN_INTRA_GAIN_PCT = 2.5
 ENABLE_TOP_LOSER = False
@@ -96,7 +97,7 @@ MIN_15M_TURNOVER_INR = 5000000.0
 MAX_DIST_FROM_HIGH_PCT = 0.40
 MAX_VWAP_EXT_PCT = 99.0
 MAX_ENTRY_PRICE = 15000.0
-MIN_SCORE = 145.0
+MIN_SCORE = 165.0
 
 # ATR14 Stops, Breakeven Lock, Progressive Trail & 5m HTF Filter
 STOP_LOSS_PCT = 1.5
@@ -122,7 +123,10 @@ DECAY_ROI_1_LOCK_PCT = 1.2
 DECAY_ROI_1_PEAK_FRAC = 0.75    # Peak-scaled 60m lock: max(1.2%, 55% of peak gain) when peak >= +2.5%
 VOL_TOP5_BYPASS_MIN_BREADTH = 0.25  # Allow Top-5 NSE Gainer [VOL] breakouts when breadth >= 25%
 ENABLE_P8_CATALYST = True
-ENABLE_STAIR_SLEEVE = True
+ENABLE_STAIR_SLEEVE = False
+ENABLE_BREADTH_SECTOR_SIZING = True
+BREADTH_SLOPE15_HALF_THRESHOLD = -0.02
+BREADTH_SECTOR_SLOT_MULT = 0.5
 DECAY_ROI_2_BARS = 0
 DECAY_ROI_2_PEAK_PCT = 1.2
 DECAY_ROI_2_LOCK_PCT = 0.5
@@ -187,7 +191,36 @@ def _get_bt_catalyst_engine(universe_syms) -> CatalystEngine:
     return _BT_CATALYST_ENGINE
 
 
-def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool = True, symbol_filter: str | None = None, day_equity: float = BASE_CAPITAL, *, replay=None):
+def compute_eod_gainers(source_data: dict, target_date: str, top_n: int = 20) -> list[dict]:
+    """Computes end-of-day % gainers from prior close across cached symbols for target_date."""
+    rows = []
+    for sym, bars in (source_data or {}).items():
+        if not isinstance(bars, list) or not bars:
+            continue
+        p_bars = [b for b in bars if str(b.get("timestamp", "")) < target_date][-200:]
+        s_bars = [b for b in bars if str(b.get("timestamp", "")).startswith(target_date)]
+        if not p_bars or not s_bars:
+            continue
+        prev_c = float(p_bars[-1].get("nse_prev_close") or compute_nse_prev_close(p_bars))
+        last_b = s_bars[-1]
+        last_c = float(last_b.get("close", 0.0))
+        if prev_c <= 0 or last_c <= 0:
+            continue
+        gain_pct = ((last_c - prev_c) / prev_c) * 100.0
+        cum_turn = sum(float(b.get("close", 0.0)) * int(b.get("volume", 0) or 0) for b in s_bars)
+        rows.append({
+            "symbol": sym,
+            "prev_close": prev_c,
+            "last_close": last_c,
+            "gain_pct": gain_pct,
+            "turnover_cr": cum_turn / 1e7,
+            "bars": len(s_bars),
+        })
+    rows.sort(key=lambda r: r["gain_pct"], reverse=True)
+    return rows[:top_n]
+
+
+def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool = True, symbol_filter: str | None = None, day_equity: float = BASE_CAPITAL, *, replay=None, eod_source_data: dict | None = None):
     t0 = time.time()
     profit_guard = replay is None or replay.rule == "profit"
     profit_skips = 0
@@ -216,7 +249,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
     atr_by_sym_ts = {}
     breadth_tot = defaultdict(int)
     breadth_grn = defaultdict(int)
-    cat_engine = _get_bt_catalyst_engine(historical_data.keys()) if replay is None and (ENABLE_P8_CATALYST or ENABLE_STAIR_SLEEVE) else None
+    cat_engine = _get_bt_catalyst_engine(historical_data.keys()) if (ENABLE_P8_CATALYST or ENABLE_STAIR_SLEEVE or ENABLE_BREADTH_SECTOR_SIZING) else None
     stair_tracker = StairTracker() if replay is None and ENABLE_STAIR_SLEEVE else None
     raw_stair_by_ts = defaultdict(list)
     gain_by_ts = defaultdict(dict)
@@ -875,18 +908,38 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
         loser_rank_at_ts[l_ts] = {s_nm: r_i for r_i, (_, s_nm) in enumerate(l_items, 1)}
 
     min_brd_at_ts = {}
+    brd_slope15_at_ts = {}
+    _min_to_brd = {}
+    _first_brd = None
     _run_min_b = 1.0
     for _b_ts in sorted(breadth_tot.keys()):
         _bt = parse_bar_time(_b_ts) or dtime(9, 15)
+        _bm = _bt.hour * 60 + _bt.minute
         if breadth_tot[_b_ts] > 0:
             _cb = breadth_grn[_b_ts] / breadth_tot[_b_ts]
             if _bt >= dtime(9, 30) and _cb < _run_min_b:
                 _run_min_b = _cb
+            _min_to_brd[_bm] = _cb
+            if _first_brd is None:
+                _first_brd = _cb
+            _ref_m = max(9 * 60 + 15, _bm - 15)
+            _ref_b = _min_to_brd.get(_ref_m)
+            if _ref_b is None:
+                _prev_ms = [m for m in _min_to_brd if m <= _ref_m]
+                _ref_b = _min_to_brd[max(_prev_ms)] if _prev_ms else _first_brd
+            brd_slope15_at_ts[_b_ts] = _cb - _ref_b
         min_brd_at_ts[_b_ts] = _run_min_b
+
+    _sorted_g_ts = sorted(gain_by_ts.keys())
+    _g_ptr = 0
+    _latest_gain_map = {}
 
     sl_count = 0
     short_count = 0
     for ts in sorted(alerts_by_minute.keys()):
+        while _g_ptr < len(_sorted_g_ts) and _sorted_g_ts[_g_ptr] <= ts:
+            _latest_gain_map.update(gain_by_ts[_sorted_g_ts[_g_ptr]])
+            _g_ptr += 1
         if replay is not None and ts < active_exit_ts:
             continue
         if active_exit_ts and ts >= active_exit_ts:
@@ -947,15 +1000,15 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 action = f"  --> [SKIPPED: [TOP] Crash Breadth {breadth_grn[ts] / breadth_tot[ts]:.1%} < {TOP_GAINER_MIN_BREADTH_PCT:.0%}]"
             elif a.direction == "TOP GAINER SURGE" and len(bought_trades) > 0 and not (
                 (
-                    a.rvol >= 8.0
+                    a.rvol >= 4.0
                     and a.price_change_pct <= 9.5
-                    and score >= 500.0
+                    and score >= 400.0
                     and a.current_price >= 100.0
                     and (dtime(10, 15) <= (parse_bar_time(ts) or dtime(10, 0)) <= dtime(13, 15))
                 )
                 or cushioned_weak_brd
             ):
-                action = "  --> [SKIPPED: Secondary [TOP] requires 10:15-13:15, RVOL>=8x, DG<=9.5%, Sc>=500]"
+                action = "  --> [SKIPPED: Secondary [TOP] requires 10:15-13:15, RVOL>=4x, DG<=9.5%, Sc>=400]"
             elif a.direction == "TOP GAINER SURGE" and early is None and rank_at_ts.get(top_sig_ts_by_sym_ts.get((a.symbol, ts), ts), {}).get(a.symbol, 999) > TOP_GAINER_MAX_RANK:
                 action = f"  --> [SKIPPED: Outside Top {TOP_GAINER_MAX_RANK} NSE Gainers]"
             elif a.direction == "TOP LOSER SHORT" and top_loser_tracker.get((a.symbol, target_date), False):
@@ -1014,6 +1067,20 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     eff_slot *= a.confirmation_scale
                     if replay is None:
                         eff_slot = first_top_budget(eff_slot, a.direction, len(bought_trades))
+                a3_capped = False
+                if ENABLE_BREADTH_SECTOR_SIZING and b_tot_cur > 0:
+                    _b_slope15 = brd_slope15_at_ts.get(ts, 0.0)
+                    _hot_sec = cat_engine.get_hot_sector(a.symbol, _latest_gain_map) if cat_engine is not None else None
+                    if _b_slope15 < BREADTH_SLOPE15_HALF_THRESHOLD and not _hot_sec:
+                        _a3_cap = base_slot * BREADTH_SECTOR_SLOT_MULT
+                        if replay is not None and replay.rule in ("half_first_top", "rising", "confirmed", "retention", "recovery", "profit"):
+                            _eff_after_top = first_top_budget(eff_slot, a.direction, len(bought_trades))
+                            if _eff_after_top > _a3_cap > 0:
+                                eff_slot *= (_a3_cap / _eff_after_top)
+                                a3_capped = True
+                        elif eff_slot > _a3_cap:
+                            eff_slot = _a3_cap
+                            a3_capped = True
                 buy_ts, buy_price = ts, a.current_price
                 if replay is not None:
                     trade = replay.simulate(a, ts, eff_slot, atr_val, day_loss_cap + realized_pnl_today,
@@ -1055,8 +1122,9 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     "type": "[RISING]" if early else tag,
                 })
                 side_lbl = "SHORT" if a.direction in ("ORL BREAKDOWN SHORT", "TOP LOSER SHORT") else "BUY"
+                a3_note = " [A3-50%]" if a3_capped else ""
                 action = (
-                    f"  --> [{side_lbl} #{len(bought_trades)}/{MAX_TRADES_PER_DAY} @ ₹{buy_price:.2f} x {qty} "
+                    f"  --> [{side_lbl} #{len(bought_trades)}/{MAX_TRADES_PER_DAY} @ ₹{buy_price:.2f} x {qty}{a3_note} "
                     f"-> Exit {exit_ts.split(' ')[1]} @ ₹{exit_px:.2f} ({reason}) | P&L: ₹{pnl_val:+,.2f}]"
                 )
             if verbose:
@@ -1084,8 +1152,22 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
     total_pnl = sum(tr["pnl"] for tr in bought_trades)
 
     if verbose:
+        eod_top20 = compute_eod_gainers(eod_source_data or historical_data, target_date, top_n=20)
         print("\n" + "=" * 124)
-        print(f"  COMPLETED TRADES PERFORMANCE ({target_date}) — MAX {MAX_TRADES_PER_DAY} TRADES/DAY | DAILY LOSS HALT: -₹{day_loss_cap:,.0f}")
+        print(f"  TRUE EOD TOP 20 GAINERS ({target_date}) — RANKED BY % VS PREV CLOSE")
+        print("=" * 124)
+        if not eod_top20:
+            print("  No EOD gainer data available.")
+        else:
+            print(f"{'Rank':<5} {'Symbol':<12} {'PrevClose':>10} {'LastClose':>10} {'EOD Gain%':>10} {'Turnover':>12} {'Bars':>6}")
+            print("-" * 124)
+            for idx, r in enumerate(eod_top20, 1):
+                print(
+                    f"#{idx:<4} {r['symbol']:<12} ₹{r['prev_close']:>9.2f} ₹{r['last_close']:>9.2f} "
+                    f"{r['gain_pct']:>+9.2f}% ₹{r['turnover_cr']:>9.2f}Cr {r['bars']:>6}"
+                )
+        print("=" * 124)
+        print(f"  BOT TRADES EXECUTED ({target_date}) — MAX {MAX_TRADES_PER_DAY} TRADES/DAY | DAILY LOSS HALT: -₹{day_loss_cap:,.0f}")
         print("=" * 124)
         if not bought_trades:
             print("  No positions bought.")
@@ -1140,12 +1222,21 @@ def main():
     pull_today = any(a.lower() in ("--pull-today", "--backfill", "pull-today") for a in raw_args)
 
     symbol_filter = None
+    pkl_path = None
     filtered_args = []
     i = 0
     while i < len(raw_args):
         arg = raw_args[i]
         if arg.lower() in ("--refresh", "-r", "refresh", "--pull-today", "--backfill", "pull-today"):
             i += 1
+            continue
+        if arg.lower() == "--pkl":
+            if i + 1 < len(raw_args) and raw_args[i + 1].lower().endswith(".pkl"):
+                pkl_path = raw_args[i + 1]
+                i += 2
+            else:
+                pkl_path = "hdfc_history_cache.pkl"
+                i += 1
             continue
         if arg.lower() in ("--symbol", "-s") and i + 1 < len(raw_args):
             symbol_filter = raw_args[i + 1].strip().upper()
@@ -1155,15 +1246,36 @@ def main():
         i += 1
 
     if pull_today:
-        raise SystemExit("Historical downloads are unavailable in this InvestRight-only build. "
-                         "Run python stream_tracker.py --record-only during market hours. "
-                         "Use python backtest_ranked.py --coverage to inspect saved minutes.")
+        import os
+        candle_url = (getattr(args, "candle_url", None) if "args" in locals() else None) or os.getenv("HDFC_CANDLE_URL", "").strip()
+        if candle_url:
+            try:
+                from historical_loader import pull_historical_to_cache
+                today_str = now_ist().strftime("%Y-%m-%d")
+                counts = pull_historical_to_cache(list(sym_to_tok.keys()), today_str, candle_url=candle_url)
+                print(f"[+] API candle pull ({today_str}): added {sum(counts.values())} bars across {len(counts)} symbols.")
+            except Exception as exc:
+                print(f"[!] API candle pull skipped ({exc}); continuing with local cache.")
+        else:
+            print("[!] No historical candle REST endpoint configured for InvestRight API; using hdfc_history_cache.pkl "
+                  "(record live ticks via `python stream_tracker.py --record-only`).")
     if "--coverage" in filtered_args:
         day = next((a for a in filtered_args if a not in ("all", "--coverage")), None)
         report_coverage(list(sym_to_tok), day)
         return
     try:
-        historical_data = load_hdfc_backtest_data(list(sym_to_tok.keys()), refresh_from_hdfc=refresh_hdfc)
+        if pkl_path is not None:
+            import pickle
+            with open(pkl_path, "rb") as _pf:
+                _raw_pkl = pickle.load(_pf)
+            _syms = {symbol_filter} if symbol_filter else set(sym_to_tok.keys())
+            historical_data = {
+                k: v for k, v in (_raw_pkl.items() if isinstance(_raw_pkl, dict) else [])
+                if k in _syms
+            }
+            print(f"[*] Loaded pickle cache: {pkl_path} ({len(historical_data)} symbols)")
+        else:
+            historical_data = load_hdfc_backtest_data(list(sym_to_tok.keys()), refresh_from_hdfc=refresh_hdfc)
     except FileNotFoundError as e:
         raise SystemExit(str(e)) from None
     all_dates = sorted({
@@ -1185,7 +1297,7 @@ def main():
         history, rows = prepare_session(days.get(previous.get(day), {}), days.get(day, {}))
         model = Replay(rows, "profit", 5)
         if history:
-            result = run_ranked_backtest(history, day, verbose=verbose, day_equity=equity, replay=model)
+            result = run_ranked_backtest(history, day, verbose=verbose, day_equity=equity, replay=model, eod_source_data=historical_data)
             if not model.problem:
                 return result
         print(f"[!] Excluded {day} from totals: {model.problem or 'no usable prior close or opening bars'}")

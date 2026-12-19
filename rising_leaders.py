@@ -20,7 +20,7 @@ def rising_signal(symbol, trigger, confirmation, ranks, first_top, breadth, prio
         return None
     earlier = (start - timedelta(minutes=5)).isoformat(sep=" ")
     first = first_top.get(symbol)
-    if first is not None and first <= confirmation:
+    if first is not None and datetime.fromisoformat(first) <= datetime.fromisoformat(confirmation):
         return None
     previous = ranks.get(earlier, {}).get(symbol)
     rank = ranks.get(trigger, {}).get(symbol)

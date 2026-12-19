@@ -20,7 +20,7 @@ class CandleBuilder:
         return [{
             "timestamp": f"{st['date']} {m // 60:02d}:{m % 60:02d}:00",
             "open": st["open"], "high": st["high"], "low": st["low"], "close": st["close"],
-            "volume": st["cum_vol"] - st["start_vol"], "ticks": st["ticks"],
+            "volume": max(0, int(st["cum_vol"]) - int(st["start_vol"])), "ticks": st["ticks"],
             "source": "HDFC_INVESTRIGHT_WS",
         }]
 

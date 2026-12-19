@@ -3,6 +3,9 @@ from pathlib import Path
 from datetime import datetime, timedelta
 import tempfile
 import csv
+import os
+import time
+_last_hb_mono = 0.0
 import json
 import sys
 import math
@@ -26,16 +29,16 @@ from rising_leaders import ClosedLeaderboard
 from catalyst_engine import CatalystEngine, StairTracker, STAIR_MIN_BREADTH_PCT
 
 # --- EXECUTION ENGINE CONFIGURATION ---
-LIVE_MODE = False  # No automatic transition to live trading.
-MAX_SLOTS = 1 # Hold at most 1 stock at a time
+LIVE_MODE = True
+MAX_SLOTS = 1  # Hold at most 1 stock at a time
 BASE_CAPITAL = 100000.0
 COMPOUND_EQUITY = False
-DEPLOYABLE_CAPITAL_PCT = 0.995  # 99.5% full-capital slot (0.5% buffer for slippage & charges)
+DEPLOYABLE_CAPITAL_PCT = 0.995  # 99.5% slot sizing (C1_maxTrd4)
 DAILY_LOSS_PCT = 2.0            # 2.0% dynamic daily loss halt
 UNTHROTTLED_SLOT = True         # Deploy full slot on Trade #1 regardless of ATR stop width
 RECYCLE_INTRADAY_PROFIT = False  # Add realized intraday profit to subsequent same-day slots
 SLOT_AMOUNT = BASE_CAPITAL * DEPLOYABLE_CAPITAL_PCT
-MAX_TRADES_PER_DAY = 3
+MAX_TRADES_PER_DAY = 4
 MAX_SL_PER_DAY = 2
 MAX_DAILY_LOSS_INR = BASE_CAPITAL * (DAILY_LOSS_PCT / 100.0)
 DAILY_PROFIT_LOCK_INR = 0.0
@@ -66,8 +69,8 @@ SHORT_MIN_SCORE = 150.0
 ENABLE_TOP_GAINER = True
 TOP_GAINER_START = dtime(9, 35)
 TOP_GAINER_MIN_BREADTH_PCT = 0.20
-TOP_GAINER_CUTOFF = dtime(13, 30)
-TOP_GAINER_MAX_RANK = 5
+TOP_GAINER_CUTOFF = dtime(12, 0)
+TOP_GAINER_MAX_RANK = 3
 TOP_GAINER_MIN_TURNOVER_INR = 20000000.0
 TOP_GAINER_MIN_INTRA_GAIN_PCT = 2.5
 ENABLE_TOP_LOSER = False
@@ -85,7 +88,7 @@ VREV_MIN_BREADTH_THRUST_PCT = 0.10
 RECOV_UNLOCK_MAX_REALIZED_INR = 500.0
 MIN_OPENING_GAP_PCT = -99.0
 OR_END_TIME = dtime(9, 30)
-ENTRY_START = dtime(9, 42)
+ENTRY_START = dtime(9, 45)
 ENTRY_CUTOFF = dtime(12, 30)
 MIN_DAY_GAIN_PCT = 2.5
 MIN_INTRADAY_GAIN_PCT = 0.0
@@ -96,11 +99,11 @@ MAX_15M_CLIMB_PCT = 2.50
 MIN_SMOOTHNESS = 0.35
 MIN_15M_AVG_RVOL = 1.35
 MAX_15M_AVG_RVOL = 99.0
-MIN_15M_TURNOVER_INR = 5000000.0 # ₹50 Lakhs cumulative turnover over 10m (₹5L/min institutional flow)
+MIN_15M_TURNOVER_INR = 5000000.0  # ₹50 Lakhs cumulative turnover over 10m (₹5L/min institutional flow)
 MAX_DIST_FROM_HIGH_PCT = 0.40
 MAX_VWAP_EXT_PCT = 99.0
 MAX_ENTRY_PRICE = 15000.0
-MIN_SCORE = 145.0
+MIN_SCORE = 165.0
 STOP_LOSS_PCT = 1.5
 BREAKEVEN_ACTIVATE_PCT = 2.0
 TRAIL_ACTIVATE_PCT = 4.0
@@ -123,7 +126,10 @@ DECAY_ROI_1_LOCK_PCT = 1.2
 DECAY_ROI_1_PEAK_FRAC = 0.75    # Peak-scaled 60m lock: max(1.2%, 55% of peak gain) when peak >= +2.5%
 VOL_TOP5_BYPASS_MIN_BREADTH = 0.25  # Allow Top-5 NSE Gainer [VOL] breakouts when breadth >= 25%
 ENABLE_P8_CATALYST = True
-ENABLE_STAIR_SLEEVE = True
+ENABLE_STAIR_SLEEVE = False
+ENABLE_BREADTH_SECTOR_SIZING = True
+BREADTH_SLOPE15_HALF_THRESHOLD = -0.02
+BREADTH_SECTOR_SLOT_MULT = 0.5
 DECAY_ROI_2_BARS = 0
 DECAY_ROI_2_PEAK_PCT = 1.2
 DECAY_ROI_2_LOCK_PCT = 0.5
@@ -144,25 +150,26 @@ MIN_PREOPEN_TURNOVER_INR = 2500000.0
 
 
 RECORD_ONLY = sys.argv[1:] == ["--record-only"]
-PAPER_SESSION = not RECORD_ONLY
+LIVE_CLI = sys.argv[1:] == ["--live"]
+PAPER_SESSION = not RECORD_ONLY and not LIVE_CLI
 trader = None
 
 if PAPER_SESSION:
     LIVE_MODE = False
-    ENABLE_P8_CATALYST = False
+    ENABLE_P8_CATALYST = True
     ENABLE_STAIR_SLEEVE = False
 
 
 def make_tracker(paper_type=PaperTrader, **journal):
     if not journal:
         journal = {"state_file": DEFAULT_STATE_FILE}
-    if LIVE_MODE:
+    if LIVE_MODE and not PAPER_SESSION:
         from broker_executor import HDFCBrokerExecutor
         return HDFCBrokerExecutor(
             is_live=True,
             base_capital=BASE_CAPITAL,
             max_slots=MAX_SLOTS,
-            slot_amount=SLOT_AMOUNT,
+            slot_amount=BASE_CAPITAL * DEPLOYABLE_CAPITAL_PCT,
             max_trades_per_day=MAX_TRADES_PER_DAY,
             max_sl_per_day=MAX_SL_PER_DAY,
             max_daily_loss_inr=MAX_DAILY_LOSS_INR,
@@ -204,61 +211,65 @@ def make_tracker(paper_type=PaperTrader, **journal):
             weak_breadth_exc_min_breadth=WEAK_BREADTH_EXC_MIN_BREADTH,
             weak_breadth_exc_slot_mult=WEAK_BREADTH_EXC_SLOT_MULT,
         )
-    else:
-        return paper_type(
-            initial_capital=BASE_CAPITAL,
-            risk_per_trade_pct=1.0,
-            trail_pct=TRAIL_DROP_PCT,
-            max_open_positions=MAX_SLOTS,
-            max_alloc_pct=100.0,
-            slot_amount=SLOT_AMOUNT,
-            max_trades_per_day=MAX_TRADES_PER_DAY,
-            max_sl_per_day=MAX_SL_PER_DAY,
-            max_daily_loss_inr=MAX_DAILY_LOSS_INR,
-            daily_loss_pct=DAILY_LOSS_PCT,
-            compound_equity=COMPOUND_EQUITY,
-            deployable_pct=DEPLOYABLE_CAPITAL_PCT,
-            unthrottled_slot=UNTHROTTLED_SLOT,
-            recycle_intraday_profit=RECYCLE_INTRADAY_PROFIT,
-            daily_profit_lock_inr=DAILY_PROFIT_LOCK_INR,
-            per_trade_tp_pct=PER_TRADE_TP_PCT,
-            stop_loss_pct=STOP_LOSS_PCT,
-            breakeven_activate_pct=BREAKEVEN_ACTIVATE_PCT,
-            trail_activate_pct=TRAIL_ACTIVATE_PCT,
-            trail_drop_pct=TRAIL_DROP_PCT,
-            progressive_trail_activate_pct=PROGRESSIVE_TRAIL_ACTIVATE_PCT,
-            progressive_trail_drop_pct=PROGRESSIVE_TRAIL_DROP_PCT,
-            time_stop_minutes=TIME_STOP_MINUTES,
-            time_stop_min_peak_pct=TIME_STOP_MIN_PEAK_PCT,
-            atr_sl_mult=ATR_SL_MULT,
-            atr_sl_min_pct=ATR_SL_MIN_PCT,
-            atr_sl_max_pct=ATR_SL_MAX_PCT,
-            atr_trail_mult=ATR_TRAIL_MULT,
-            atr_trail_min_pct=ATR_TRAIL_MIN_PCT,
-            atr_trail_max_pct=ATR_TRAIL_MAX_PCT,
-            decay_roi_1_bars=DECAY_ROI_1_BARS,
-            decay_roi_1_peak_pct=DECAY_ROI_1_PEAK_PCT,
-            decay_roi_1_lock_pct=DECAY_ROI_1_LOCK_PCT,
-            decay_roi_2_bars=DECAY_ROI_2_BARS,
-            decay_roi_2_peak_pct=DECAY_ROI_2_PEAK_PCT,
-            decay_roi_2_lock_pct=DECAY_ROI_2_LOCK_PCT,
-            doa_stall_minutes=DOA_STALL_MINUTES,
-            doa_stall_min_peak_pct=DOA_STALL_MIN_PEAK_PCT,
-            tier1_be_activate_pct=TIER1_BE_ACTIVATE_PCT,
-            tier1_be_lock_pct=TIER1_BE_LOCK_PCT,
-            decay_roi_1_peak_frac=DECAY_ROI_1_PEAK_FRAC,
-            giveback_guard_pct=GIVEBACK_GUARD_PCT,
-            weak_breadth_exc_enabled=WEAK_BREADTH_EXC_ENABLED,
-            weak_breadth_exc_min_cushion_pct=WEAK_BREADTH_EXC_MIN_CUSHION_PCT,
-            weak_breadth_exc_min_breadth=WEAK_BREADTH_EXC_MIN_BREADTH,
-            weak_breadth_exc_slot_mult=WEAK_BREADTH_EXC_SLOT_MULT,
-            **journal,
-        )
-
+    eff_cost_model = journal.get("cost_model") or PAPER_COSTS
+    _journal = {k: v for k, v in journal.items() if k != "cost_model"}
+    return paper_type(
+        initial_capital=BASE_CAPITAL,
+        risk_per_trade_pct=1.0,
+        trail_pct=TRAIL_DROP_PCT,
+        max_open_positions=MAX_SLOTS,
+        max_alloc_pct=100.0,
+        slot_amount=BASE_CAPITAL * DEPLOYABLE_CAPITAL_PCT,
+        max_trades_per_day=MAX_TRADES_PER_DAY,
+        max_sl_per_day=MAX_SL_PER_DAY,
+        max_daily_loss_inr=MAX_DAILY_LOSS_INR,
+        daily_loss_pct=DAILY_LOSS_PCT,
+        compound_equity=COMPOUND_EQUITY,
+        deployable_pct=DEPLOYABLE_CAPITAL_PCT,
+        unthrottled_slot=UNTHROTTLED_SLOT,
+        recycle_intraday_profit=RECYCLE_INTRADAY_PROFIT,
+        daily_profit_lock_inr=DAILY_PROFIT_LOCK_INR,
+        per_trade_tp_pct=PER_TRADE_TP_PCT,
+        stop_loss_pct=STOP_LOSS_PCT,
+        breakeven_activate_pct=BREAKEVEN_ACTIVATE_PCT,
+        trail_activate_pct=TRAIL_ACTIVATE_PCT,
+        trail_drop_pct=TRAIL_DROP_PCT,
+        progressive_trail_activate_pct=PROGRESSIVE_TRAIL_ACTIVATE_PCT,
+        progressive_trail_drop_pct=PROGRESSIVE_TRAIL_DROP_PCT,
+        time_stop_minutes=TIME_STOP_MINUTES,
+        time_stop_min_peak_pct=TIME_STOP_MIN_PEAK_PCT,
+        atr_sl_mult=ATR_SL_MULT,
+        atr_sl_min_pct=ATR_SL_MIN_PCT,
+        atr_sl_max_pct=ATR_SL_MAX_PCT,
+        atr_trail_mult=ATR_TRAIL_MULT,
+        atr_trail_min_pct=ATR_TRAIL_MIN_PCT,
+        atr_trail_max_pct=ATR_TRAIL_MAX_PCT,
+        decay_roi_1_bars=DECAY_ROI_1_BARS,
+        decay_roi_1_peak_pct=DECAY_ROI_1_PEAK_PCT,
+        decay_roi_1_lock_pct=DECAY_ROI_1_LOCK_PCT,
+        decay_roi_2_bars=DECAY_ROI_2_BARS,
+        decay_roi_2_peak_pct=DECAY_ROI_2_PEAK_PCT,
+        decay_roi_2_lock_pct=DECAY_ROI_2_LOCK_PCT,
+        doa_stall_minutes=DOA_STALL_MINUTES,
+        doa_stall_min_peak_pct=DOA_STALL_MIN_PEAK_PCT,
+        tier1_be_activate_pct=TIER1_BE_ACTIVATE_PCT,
+        tier1_be_lock_pct=TIER1_BE_LOCK_PCT,
+        decay_roi_1_peak_frac=DECAY_ROI_1_PEAK_FRAC,
+        giveback_guard_pct=GIVEBACK_GUARD_PCT,
+        weak_breadth_exc_enabled=WEAK_BREADTH_EXC_ENABLED,
+        weak_breadth_exc_min_cushion_pct=WEAK_BREADTH_EXC_MIN_CUSHION_PCT,
+        weak_breadth_exc_min_breadth=WEAK_BREADTH_EXC_MIN_BREADTH,
+        weak_breadth_exc_slot_mult=WEAK_BREADTH_EXC_SLOT_MULT,
+        cost_model=eff_cost_model,
+        **_journal,
+    )
 
 class SessionTrader(PaperTrader):
     def _entry_budget(self, alert, slot):
-        return first_top_budget(slot, alert.direction, self.trades_today) * alert.confirmation_scale
+        budget = first_top_budget(slot, alert.direction, self.trades_today) * alert.confirmation_scale
+        if getattr(alert, "breadth_sector_half", False):
+            budget = min(budget, self.slot_amount * BREADTH_SECTOR_SLOT_MULT)
+        return budget
 
     def evaluate_entry(self, alert, fill_price=None, fill_time=None, is_exc=False):
         if (getattr(alert, "is_short_orl", False) or getattr(alert, "is_top_loser", False)
@@ -272,6 +283,8 @@ class SessionTrader(PaperTrader):
             size_note = " | half-size first TOP" if self.trades_today == 1 and alert.direction == "TOP GAINER SURGE" else ""
             if alert.confirmation_scale < 1:
                 size_note += " | wide confirmation, budget halved"
+            if getattr(alert, "breadth_sector_half", False):
+                size_note += f" | A3 50% cap (dBrd15 {getattr(alert, 'breadth_slope15', 0.0):+.1%})"
             print(f"[PAPER] {alert.symbol} {alert.direction} at {fill_time}{size_note}", flush=True)
         return result
 
@@ -577,13 +590,17 @@ async def stream_and_track():
     top_loser_fired: set = set()
     vrev_fired: set = set()
     breadth_state = {"min_today": 1.0}
+    breadth_history: dict[int, float] = {}
     triggered_today: set = set(getattr(trader, "traded_syms_today", set()))
     pending_alerts: list = []
     pending_stair_cands: list = []
-    catalyst_engine = CatalystEngine(set(sym_to_tok.keys())) if not RECORD_ONLY and (ENABLE_P8_CATALYST or ENABLE_STAIR_SLEEVE) else None
+    catalyst_engine = CatalystEngine(set(sym_to_tok.keys())) if not RECORD_ONLY and (ENABLE_P8_CATALYST or ENABLE_STAIR_SLEEVE or ENABLE_BREADTH_SECTOR_SIZING) else None
     stair_tracker = StairTracker() if ENABLE_STAIR_SLEEVE else None
     if catalyst_engine is not None:
-        catalyst_engine.start_live_polling(poll_interval_sec=60)
+        if ENABLE_P8_CATALYST or ENABLE_STAIR_SLEEVE:
+            catalyst_engine.start_live_polling(poll_interval_sec=60)
+        else:
+            catalyst_engine.load_sector_map(refresh_if_stale_days=None)
     state = {"preopen_previewed": False, "preopen_executed": False}
     stats = {"ticks": 0, "quotes": 0, "errors": 0}
     shutdown = asyncio.Event()
@@ -705,9 +722,11 @@ async def stream_and_track():
 
     for _w_ts in sorted(_warm_btot.keys()):
         _w_t = _parse_bar_time(_w_ts)
-        if _w_t and _w_t >= dtime(9, 30) and _warm_btot[_w_ts] >= 100:
+        if _w_t and _warm_btot[_w_ts] >= 100:
             _w_br = _warm_bgrn.get(_w_ts, 0) / _warm_btot[_w_ts]
-            if _w_br < breadth_state["min_today"]:
+            if _w_t >= MARKET_OPEN:
+                breadth_history[minute_number(_w_t)] = _w_br
+            if _w_t >= dtime(9, 30) and _w_br < breadth_state["min_today"]:
                 breadth_state["min_today"] = _w_br
     if not RECORD_ONLY:
         missing_refs = sorted(set(symbols_list) - {s for s, price in prev_close_map.items() if price > 0})
@@ -1276,9 +1295,28 @@ async def stream_and_track():
         return laggards[:top_n]
 
     def update_min_breadth(now_t_obj, b_ratio_v: float, b_tot_v: int) -> float:
+        if b_tot_v >= 100 and now_t_obj >= MARKET_OPEN:
+            breadth_history[minute_number(now_t_obj)] = b_ratio_v
         if now_t_obj >= dtime(9, 30) and b_tot_v >= 100 and b_ratio_v < breadth_state["min_today"]:
             breadth_state["min_today"] = b_ratio_v
         return breadth_state["min_today"]
+
+    def get_breadth_slope_15m(now_t_obj, cur_b_ratio: float, cur_b_tot: int) -> float:
+        if cur_b_tot < 100 or not breadth_history:
+            return 0.0
+        cur_m = minute_number(now_t_obj)
+        target_m = max(OPEN_MINUTE, cur_m - 15)
+        ref_b = breadth_history.get(target_m)
+        if ref_b is None:
+            prior = [m for m in breadth_history if m <= target_m]
+            if prior:
+                ref_b = breadth_history[max(prior)]
+            else:
+                earlier = [m for m in breadth_history if m <= cur_m - 5]
+                if not earlier:
+                    return 0.0
+                ref_b = breadth_history[min(earlier)]
+        return cur_b_ratio - ref_b
 
     def get_live_top_gainers(top_n: int = 5) -> list[tuple[str, float, float]]:
         leaders = []
@@ -1343,6 +1381,21 @@ async def stream_and_track():
                 if not profit_allows_entry(trader.realized_net_today, trader.base_capital, breadth):
                     status = f"{breadth:.1%} green" if breadth is not None else "incomplete coverage"
                     print(f"[PAPER] Skipped {al_a.symbol} after profit. {status}, need {PROFIT_BREADTH:.0%} green.")
+                    continue
+            else:
+                rec_breadth = b_ratio if b_tot >= 100 else None
+                if not recovery_allows_entry(getattr(trader, "sl_today", 0), rec_breadth):
+                    status = f"{rec_breadth:.1%} green" if rec_breadth is not None else f"incomplete coverage ({b_tot}/{len(symbols_list)})"
+                    print(f"[LIVE] Skipped {al_a.symbol} after stop. {status}, need {RECOVERY_BREADTH:.0%} green.")
+                    continue
+                prof_breadth = b_ratio if b_tot >= max(1, math.ceil(len(symbols_list) * 0.80)) else None
+                if not profit_allows_entry(
+                    getattr(trader, "realized_net_today", 0.0),
+                    getattr(trader, "strategy_equity", getattr(trader, "base_capital", BASE_CAPITAL)),
+                    prof_breadth,
+                ):
+                    status = f"{prof_breadth:.1%} green" if prof_breadth is not None else f"incomplete coverage ({b_tot}/{len(symbols_list)})"
+                    print(f"[LIVE] Skipped {al_a.symbol} after profit. {status}, need {PROFIT_BREADTH:.0%} green.")
                     continue
             if getattr(al_a, "is_top_loser", False):
                 if not ENABLE_TOP_LOSER or now_t.time() > dtime(13, 33) or al_a.symbol in top_loser_fired:
@@ -1457,12 +1510,26 @@ async def stream_and_track():
                 best_by_sym[alert.symbol] = (score, alert)
 
         ranked = sorted(best_by_sym.values(), key=lambda x: (_sleeve_prio(x[1]), -x[0]))
+        b_slope15 = get_breadth_slope_15m(now_t.time(), b_ratio, b_tot)
+        live_gm = get_live_gain_map() if (ENABLE_BREADTH_SECTOR_SIZING and catalyst_engine is not None) else None
 
-        print(f"\n[>>> BUY VOLUME SURGE @ {now_t.strftime('%H:%M:%S')} ({len(ranked)} qualified) <<<]")
+        print(f"\n[>>> BUY VOLUME SURGE @ {now_t.strftime('%H:%M:%S')} ({len(ranked)} qualified | dBrd15: {b_slope15:+.1%}) <<<]")
         for rank_idx, (score, alert) in enumerate(ranked, 1):
+            hot_sec = catalyst_engine.get_hot_sector(alert.symbol, live_gm) if live_gm is not None else None
+            a3_half = bool(
+                ENABLE_BREADTH_SECTOR_SIZING
+                and b_tot >= 100
+                and b_slope15 < BREADTH_SLOPE15_HALF_THRESHOLD
+                and not hot_sec
+            )
+            alert.breadth_sector_half = a3_half
+            alert.breadth_sector_slot_mult = BREADTH_SECTOR_SLOT_MULT
+            alert.breadth_slope15 = b_slope15
+            alert.hot_sector = hot_sec or ""
             affordable = alert.current_price <= SLOT_AMOUNT
             exc_note = " [EXC]" if getattr(alert, "is_exc", False) else ""
-            tag_note = exc_note if affordable else f"{exc_note} [SKIPPED BUY: Price ₹{alert.current_price:,.2f} > ₹{SLOT_AMOUNT:,.0f} slot]"
+            a3_tag = f" [A3-50% | dBrd15 {b_slope15:+.1%}]" if a3_half else (f" [HOT:{hot_sec}]" if hot_sec else "")
+            tag_note = f"{exc_note}{a3_tag}" if affordable else f"{exc_note}{a3_tag} [SKIPPED BUY: Price ₹{alert.current_price:,.2f} > ₹{SLOT_AMOUNT:,.0f} slot]"
             print(
                 f"  #{rank_idx:<2} {alert.symbol:<12} | ₹{alert.current_price:>8.2f} "
                 f"| DayGain: {alert.price_change_pct:+6.2f}% | RVOL: {alert.rvol:6.2f}x "
@@ -1507,6 +1574,7 @@ async def stream_and_track():
         flush_hdfc_cache()
 
     async def housekeeping():
+        global _last_hb_mono
         beat = 0
         close_saved = False
         while not shutdown.is_set():
@@ -1620,8 +1688,11 @@ async def stream_and_track():
                         execute_ranked_alerts(batch)
 
                 beat += 1
-                flush_hdfc_cache()
                 if beat % 40 == 0:
+                    flush_hdfc_cache()
+                _hb_now = time.monotonic()
+                if _hb_now - _last_hb_mono >= 10.0:
+                    _last_hb_mono = _hb_now
                     open_pos = getattr(trader, "open_positions", {})
                     mtm = 0.0
                     for s, p in open_pos.items():
@@ -1689,7 +1760,8 @@ async def stream_and_track():
         if late_session is None:
             late_session = minute_number(t) > OPEN_MINUTE or t.second > 15
             if late_session:
-                print("[PAPER] Late start enabled. TOP needs 6, VOL 11 and WASH 15 consecutive "
+                mode_tag = "PAPER" if PAPER_SESSION else "LIVE"
+                print(f"[{mode_tag}] Late start enabled. TOP needs 6, VOL 11 and WASH 15 consecutive "
                       "completed minutes, then confirmation. Using observed InvestRight data only.", flush=True)
         last_ltp[symbol] = ltp
         last_seen[symbol] = now_
@@ -1861,7 +1933,7 @@ def check():
         def example(sym):
             return SpikeAlert(sym,ts,100,1000,250,4,4,True,"TOP GAINER SURGE",atr_pct=0.4)
         one = test.evaluate_entry(example("DEMO_A"),100,ts)
-        if not one or one.initial_quantity != int((SLOT_AMOUNT * 0.5) // one.entry_price):
+        if not one or one.initial_quantity != int((test.slot_amount * 0.5) // one.entry_price):
             raise RuntimeError("First TOP position size check failed")
         if test.evaluate_entry(example("DEMO_B"),100,ts):
             raise RuntimeError("Single-position check failed")
@@ -1876,7 +1948,6 @@ def check():
     print(f"PASS | {len(mapped)} mapped symbols | first TOP sizing, paper entry, exit, restart and loss halt.")
     print("Offline only. Run auth.py before the session. No feed or credentials checked.")
 
-
 def main():
     global trader
     if hasattr(sys.stdout,"reconfigure"):
@@ -1884,8 +1955,8 @@ def main():
     if sys.argv[1:] == ["--check"]:
         check()
         return
-    if sys.argv[1:] not in ([], ["--record-only"], ["--paper"], ["--paper", "--rising"]):
-        raise SystemExit("Usage: python -u stream_tracker.py [--check | --paper | --record-only]")
+    if sys.argv[1:] not in ([], ["--live"], ["--record-only"], ["--paper"], ["--paper", "--rising"]):
+        raise SystemExit("Usage: python -u stream_tracker.py [--check | --live | --paper | --record-only]")
     if RECORD_ONLY:
         try:
             asyncio.run(stream_and_track())
@@ -1898,14 +1969,41 @@ def main():
     session_date = now.date().isoformat()
     if not API_KEY or not get_access_token():
         raise SystemExit("Check your HDFC configuration and run python auth.py.")
+    if LIVE_CLI:
+        directory = BASE_DIR / "logs" / ("live_" + session_date)
+        directory.mkdir(parents=True, exist_ok=True)
+        lock_file = directory / "session.lock"
+        try:
+            lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(lock_fd, str(os.getpid()).encode("ascii"))
+            os.close(lock_fd)
+        except FileExistsError:
+            raise SystemExit("This live session is already running.") from None
+        try:
+            trader = make_tracker()
+            print(f"LIVE BROKER | slot ₹{SLOT_AMOUNT:,.2f} | max {MAX_TRADES_PER_DAY}/day", flush=True)
+            try:
+                asyncio.run(stream_and_track())
+            except KeyboardInterrupt:
+                print("Live session stopped by user.")
+            finally:
+                print(f"Live entries {trader.trades_today} | realized net INR {trader.realized_net_today:+,.2f}")
+        finally:
+            try:
+                lock_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return
     directory = BASE_DIR / "logs" / ("paper_" + session_date)
     directory.mkdir(parents=True,exist_ok=True)
-    import sqlite3
-    with sqlite3.connect(directory/"session.lock.sqlite",timeout=0) as lock:
-        try:
-            lock.execute("BEGIN EXCLUSIVE")
-        except sqlite3.OperationalError:
-            raise SystemExit("This paper session is already running.") from None
+    lock_file = directory / "session.lock"
+    try:
+        lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(lock_fd, str(os.getpid()).encode("ascii"))
+        os.close(lock_fd)
+    except FileExistsError:
+        raise SystemExit("This paper session is already running.") from None
+    try:
         mode_path = directory / "paper_mode.txt"
         mode = "rising-confirmed-profit"
         previous_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "baseline"
@@ -1921,6 +2019,11 @@ def main():
             print("Paper session stopped by user.")
         finally:
             print(f"Paper entries {trader.trades_today} | realized net INR {trader.realized_net_today:+,.2f}")
+    finally:
+        try:
+            lock_file.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     main()

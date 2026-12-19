@@ -24,6 +24,16 @@ class SpikeAlert:
     is_early_gap: bool = False
     early_sl_pct: float = 0.55
     confirmation_scale: float = 1.0
+    is_top_gainer: bool = False
+    is_top_loser: bool = False
+    is_short_orl: bool = False
+    is_pm_wash: bool = False
+    is_vrev: bool = False
+    is_stair: bool = False
+    is_exc: bool = False
+    ranked_at_sig: bool = False
+    trigger_stamp: str = ""
+    atr_pct_override: float = 0.0
 
 
 def breakout_scale(trigger_time: str, trigger_close: float, atr_pct: float, bar: dict) -> float:

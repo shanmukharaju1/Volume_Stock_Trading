@@ -1,9 +1,8 @@
 import csv
 import io
 import json
-import sqlite3
 import math
-from contextlib import closing
+import pickle
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,12 +12,12 @@ from config import API_KEY, BASE_DIR, BASE_URL, get_auth_headers, now_ist
 
 TOKEN_MAP_FILE = BASE_DIR / "token_map.json"
 HDFC_MASTER_CACHE = BASE_DIR / "hdfc_security_master.csv"
-HDFC_HIST_CACHE = BASE_DIR / "investright_1m.sqlite3"
+HDFC_HIST_CACHE = BASE_DIR / "hdfc_history_cache.pkl"
 SOURCE = "HDFC_INVESTRIGHT_WS"
 MASTER_ENDPOINT = f"{BASE_URL}/security-master"
 
 _LOCK = threading.Lock()
-_PENDING: list[tuple] = []
+_PENDING: list[tuple[str, dict]] = []
 
 
 def _compute_nse_vwap_close(prior_bars: list[dict]) -> float:
@@ -98,103 +97,139 @@ def get_hdfc_official_prev_closes(symbols: list[str], force_refresh: bool = Fals
     return out
 
 
-def _connect():
-    db = sqlite3.connect(HDFC_HIST_CACHE, timeout=5)
-    db.execute("""CREATE TABLE IF NOT EXISTS bars(
-        symbol TEXT NOT NULL, stamp TEXT NOT NULL, open REAL NOT NULL,
-        high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
-        volume INTEGER NOT NULL CHECK(volume>=0), ticks INTEGER NOT NULL CHECK(ticks>0),
-        source TEXT NOT NULL CHECK(source='HDFC_INVESTRIGHT_WS'),
-        PRIMARY KEY(symbol, stamp)) WITHOUT ROWID""")
-    return db
+def _read_pkl_store(cache_path: Path = HDFC_HIST_CACHE) -> dict[str, list[dict]]:
+    if not cache_path.exists():
+        return {}
+    try:
+        with open(cache_path, "rb") as f:
+            data = pickle.load(f)
+    except (pickle.UnpicklingError, EOFError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_pkl_store(store: dict[str, list[dict]], cache_path: Path = HDFC_HIST_CACHE) -> None:
+    tmp_path = cache_path.with_suffix(".pkl.tmp")
+    with open(tmp_path, "wb") as f:
+        pickle.dump(store, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp_path.replace(cache_path)
 
 
 def _load_local_bar_store(since: str = "") -> dict[str, dict[str, dict]]:
-    """Read the dedicated InvestRight database. Never deserialize legacy pickles."""
-    store = {}
-    if not HDFC_HIST_CACHE.exists():
-        return store
-    with closing(_connect()) as db:
-        for sym, stamp, op, hi, lo, cl, volume, ticks, source in db.execute(
-            "SELECT symbol,stamp,open,high,low,close,volume,ticks,source FROM bars "
-            "WHERE source=? AND ticks>0 AND stamp>=?", (SOURCE, since)
-        ):
-            store.setdefault(sym, {})[stamp] = dict(timestamp=stamp, open=op, high=hi,
-                low=lo, close=cl, volume=volume, ticks=ticks, source=source)
+    """Load bar history from hdfc_history_cache.pkl keyed by symbol -> timestamp -> bar."""
+    raw = _read_pkl_store(HDFC_HIST_CACHE)
+    store: dict[str, dict[str, dict]] = {}
+    for sym, bars in raw.items():
+        if not isinstance(bars, list):
+            continue
+        for b in bars:
+            stamp = str(b.get("timestamp", ""))
+            if not stamp or (since and stamp < since):
+                continue
+            if int(b.get("ticks", 1)) <= 0:
+                continue
+            store.setdefault(sym, {})[stamp] = dict(b)
     return store
 
 
 def append_live_bars(symbol: str, bars: list[dict]) -> None:
-    """Queue only completed minutes emitted by the InvestRight candle builder."""
+    """Queue completed 1m bars emitted by the candle builder for pickle persistence."""
     if not bars:
         return
-    rows = []
+    clean_items: list[tuple[str, dict]] = []
     for b in bars:
-        if b.get("source") != SOURCE or b.get("ticks", 0) <= 0:
+        if b.get("source") != SOURCE or int(b.get("ticks", 0)) <= 0:
             raise ValueError("Missing InvestRight quote provenance")
-        stamp = b["timestamp"]
+        stamp = str(b["timestamp"])
         dt = datetime.fromisoformat(stamp)
         if stamp != dt.strftime("%Y-%m-%d %H:%M:00") or not "09:15" <= stamp[11:16] <= "15:29":
             raise ValueError(f"Invalid regular-session minute {stamp}")
         prices = [float(b[k]) for k in ("open", "high", "low", "close")]
         if not all(math.isfinite(v) and v > 0 for v in prices) or prices[1] != max(prices) or prices[2] != min(prices):
             raise ValueError(f"Invalid OHLC for {symbol} {stamp}")
-        if int(b["volume"]) < 0:
+        vol = int(b.get("volume", 0))
+        if vol < 0:
             raise ValueError("Negative volume")
-        rows.append((symbol, stamp, *prices, int(b["volume"]), int(b["ticks"]), SOURCE))
+        item = dict(b)
+        item["open"], item["high"], item["low"], item["close"] = prices
+        item["volume"] = vol
+        item["ticks"] = max(int(b.get("ticks", 1)), 1)
+        clean_items.append((symbol, item))
     with _LOCK:
-        _PENDING.extend(rows)
+        _PENDING.extend(clean_items)
 
 
 def flush_hdfc_cache() -> None:
-    """Commit a batch atomically. Keep pending bars for retry if a write fails."""
+    """Merge queued 1m bars atomically into HDFC_HIST_CACHE (.pkl)."""
     with _LOCK:
         if not _PENDING:
             return
-        with closing(_connect()) as db, db:
-            db.executemany("INSERT INTO bars VALUES (?,?,?,?,?,?,?,?,?) "
-                           "ON CONFLICT(symbol, stamp) DO NOTHING", _PENDING)
+        pending = list(_PENDING)
         _PENDING.clear()
+
+    try:
+        store = _read_pkl_store(HDFC_HIST_CACHE)
+        by_sym: dict[str, dict[str, dict]] = {}
+        for sym, bars in store.items():
+            if isinstance(bars, list):
+                by_sym[sym] = {str(b.get("timestamp", "")): dict(b) for b in bars if b.get("timestamp")}
+        for sym, item in pending:
+            ts = str(item["timestamp"])
+            by_sym.setdefault(sym, {}).setdefault(ts, item)
+        merged = {
+            sym: [ts_map[k] for k in sorted(ts_map.keys())]
+            for sym, ts_map in by_sym.items()
+        }
+        _write_pkl_store(merged, HDFC_HIST_CACHE)
+    except Exception:
+        with _LOCK:
+            _PENDING[:0] = pending
+        raise
 
 
 def report_coverage(symbols, day=None):
-    """Report observed regular-session minutes, including symbols with no rows."""
-    counts = {}
+    """Report observed regular-session minutes from HDFC_HIST_CACHE (.pkl)."""
+    raw = _read_pkl_store(HDFC_HIST_CACHE)
     wanted = set(symbols)
-    if HDFC_HIST_CACHE.exists():
-        with closing(_connect()) as db:
-            sql = ("SELECT substr(stamp,1,10),symbol,count(*),max(substr(stamp,12,5)) "
-                   "FROM bars WHERE source=? AND ticks>0")
-            args = [SOURCE]
-            if day:
-                sql += " AND stamp BETWEEN ? AND ?"
-                args += [day + " 09:15:00", day + " 15:29:00"]
-            for d, sym, n, last in db.execute(sql + " GROUP BY 1,2", args):
-                if sym in wanted:
-                    counts.setdefault(d, []).append((n, last))
+    counts: dict[str, list[tuple[int, str]]] = {}
+    for sym, bars in raw.items():
+        if sym not in wanted or not isinstance(bars, list):
+            continue
+        per_day: dict[str, list[str]] = {}
+        for b in bars:
+            stamp = str(b.get("timestamp", ""))
+            if len(stamp) < 16:
+                continue
+            d = stamp[:10]
+            hm = stamp[11:16]
+            if not ("09:15" <= hm <= "15:29"):
+                continue
+            if day and d != day:
+                continue
+            per_day.setdefault(d, []).append(hm)
+        for d, hms in per_day.items():
+            counts.setdefault(d, []).append((len(hms), max(hms)))
     if day:
         counts.setdefault(day, [])
     if not counts:
-        print("No InvestRight minutes recorded. Run python stream_tracker.py --record-only during market hours.")
+        print("No cached minutes found in hdfc_history_cache.pkl.")
     for d, rows in sorted(counts.items()):
-        print(f"{d}  HDFC InvestRight 1m  symbols {len(rows)}/{len(wanted)}  "
+        print(f"{d}  Pickle Cache 1m  symbols {len(rows)}/{len(wanted)}  "
               f"full 375 {sum(n == 375 for n, _ in rows)}  "
               f"15:29 {sum(t == '15:29' for _, t in rows)}  "
               f"observed {sum(n for n, _ in rows):,}/{len(wanted)*375:,}")
 
 
 def load_hdfc_backtest_data(symbols: list[str] | None = None, refresh_from_hdfc: bool = False) -> dict[str, list[dict]]:
-    """
-    Loads the HDFC InvestRight WebSocket 1m bar archive for backtesting.
-    When refresh_from_hdfc=True, syncs fresh Security Master & official closes from HDFC Open API.
-    """
-    store = _load_local_bar_store()
-    if not store:
-        raise FileNotFoundError(
-            "No HDFC InvestRight minutes. Run python stream_tracker.py --record-only during market hours. Legacy mixed caches are ignored."
+    """Loads 1m bar archive from HDFC_HIST_CACHE (.pkl) for backtesting."""
+    raw = _read_pkl_store(HDFC_HIST_CACHE)
+    if not raw:
+        raise SystemExit(
+            f"No historical bar data found in {HDFC_HIST_CACHE}. "
+            "Run `python stream_tracker.py --record-only` to record live ticks."
         )
 
-    target_syms = symbols if symbols else sorted(store.keys())
+    target_syms = symbols if symbols else sorted(raw.keys())
     official_closes = {}
     if refresh_from_hdfc:
         official_closes = get_hdfc_official_prev_closes(target_syms, force_refresh=True)
@@ -203,10 +238,10 @@ def load_hdfc_backtest_data(symbols: list[str] | None = None, refresh_from_hdfc:
     today_str = now_ist().strftime("%Y-%m-%d")
     data: dict[str, list[dict]] = {}
     for sym in target_syms:
-        s_map = store.get(sym, {})
-        if not s_map:
+        bars_raw = raw.get(sym, [])
+        if not isinstance(bars_raw, list) or not bars_raw:
             continue
-        bars = [s_map[k] for k in sorted(s_map.keys())]
+        bars = sorted([dict(b) for b in bars_raw if b.get("timestamp")], key=lambda x: str(x["timestamp"]))
         if official_closes.get(sym, 0.0) > 0:
             prior_idx = [i for i, b in enumerate(bars) if str(b.get("timestamp", "")) < today_str]
             if prior_idx:
@@ -215,7 +250,7 @@ def load_hdfc_backtest_data(symbols: list[str] | None = None, refresh_from_hdfc:
                 bars[prior_idx[-1]] = last_b
         data[sym] = bars
 
-    print(f"[*] Loaded HDFC InvestRight WebSocket historical archive ({len(data)} symbols) from {HDFC_HIST_CACHE.name}.", flush=True)
+    print(f"[*] Loaded historical archive ({len(data)} symbols) from {HDFC_HIST_CACHE.name}.", flush=True)
     return data
 
 
@@ -227,18 +262,13 @@ def preload_intraday_history(
     previous_closes: dict | None = None,
 ) -> dict[str, list[dict]]:
     """
-    Pure-HDFC live warm-up loader:
-      1. Fetches official NSE previous closes from HDFC Security Master (/oapi/v1/security-master).
-      2. Loads local HDFC 1m bar history for 20-bar RVOL & 14-bar ATR lookback.
-      3. Anchors prior-session close to HDFC's official close_price.
+    Live warm-up loader using HDFC Security Master prev_close + hdfc_history_cache.pkl bars.
     """
     today_dt = now_ist()
     today_str = today_dt.strftime("%Y-%m-%d")
 
     print(f"[*] Loading official prev_close & 1m baseline from HDFC Open API ({len(symbols)} stocks)...")
     official_closes = get_hdfc_official_prev_closes(symbols)
-
-    # Warm up only from recent sessions, not the entire archive.
     recent = _load_local_bar_store((today_dt - timedelta(days=14)).date().isoformat())
 
     from datetime import date as _date
@@ -293,7 +323,6 @@ def preload_intraday_history(
             last_b = dict(prior[-1])
             last_b["nse_prev_close"] = nse_pc
             prior[-1] = last_b
-        # A reference price is not a recorded one-minute candle.
         if previous_closes is not None and hdfc_prev_c > 0:
             previous_closes[sym] = hdfc_prev_c
 

@@ -34,7 +34,7 @@ class PaperTests(unittest.TestCase):
                                          get_access_token=lambda: "offline",
                                          load_token_map=lambda: ({"ABC": "1"}, {"1": "ABC"}),
                                          trader=None))
-        stack.enter_context(patch.object(history, "HDFC_HIST_CACHE", self.root / "quotes.sqlite3"))
+        stack.enter_context(patch.object(history, "HDFC_HIST_CACHE", self.root / "hdfc_history_cache.pkl"))
         for module in (stream, history, paper_trader):
             stack.enter_context(patch.object(module, "now_ist", lambda: self.now))
         stack.enter_context(patch("requests.sessions.Session.request", side_effect=AssertionError("network")))

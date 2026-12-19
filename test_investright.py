@@ -23,7 +23,7 @@ class InvestRightTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.db = self.root / "investright_1m.sqlite3"
+        self.db = self.root / "hdfc_history_cache.pkl"
         self.override(h, "HDFC_HIST_CACHE", self.db)
         self.override(h, "_PENDING", [])
         self.builder = CandleBuilder()
@@ -61,13 +61,13 @@ class InvestRightTests(unittest.TestCase):
     def test_unknown_data_cannot_enter(self):
         legacy = self.root / "hdfc_history_cache.pkl"
         legacy.write_bytes(b"untagged")
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(SystemExit):
             h.load_hdfc_backtest_data()
         self.assertEqual(legacy.read_bytes(), b"untagged")
         for bar in [{}, {"source":"unverified", "ticks":3}, {"source":h.SOURCE,"ticks":0}]:
             with self.assertRaises(ValueError):
                 h.append_live_bars("ABC",[bar])
-        self.assertFalse(self.db.exists())
+        self.assertFalse((self.root / "investright_1m.sqlite3").exists())
 
     def test_no_synthetic_bars_or_volume_spike(self):
         b = self.builder
