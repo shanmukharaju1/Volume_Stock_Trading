@@ -325,14 +325,18 @@ class SessionTrader(PaperTrader):
 
 def record_rising_entry(directory, alert, position):
     ranks = alert.rising
+    directory.mkdir(parents=True, exist_ok=True)
+    entry_time = position["entry_time"] if isinstance(position, dict) else position.entry_time
+    entry_price = position["entry_price"] if isinstance(position, dict) else position.entry_price
+    qty = position["quantity"] if isinstance(position, dict) else position.initial_quantity
     path = directory / "rising_entries.csv"
     with path.open("a", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         if file.tell() == 0:
             writer.writerow(["symbol", "trigger_ist", "confirmation_ist", "fill_ist", "rank_5m_before",
                              "trigger_rank", "confirmation_rank", "green_fraction", "entry_price", "quantity"])
-        writer.writerow([alert.symbol, alert.trigger_stamp, alert.timestamp, position.entry_time,
-                         *ranks, position.entry_price, position.initial_quantity])
+        writer.writerow([alert.symbol, alert.trigger_stamp, alert.timestamp, entry_time,
+                         *ranks, entry_price, qty])
     print(f"[RISING] {alert.symbol} ranks {ranks.previous} -> {ranks.trigger} -> {ranks.confirmation}"
           f" | breadth {ranks.breadth:.1%}", flush=True)
 
@@ -618,7 +622,7 @@ async def stream_and_track():
     seen_minutes = {}
     # Use the first market quote, since even an on-time launch can connect late.
     late_session = None
-    leaderboard = ClosedLeaderboard(symbols_list) if PAPER_SESSION else None
+    leaderboard = ClosedLeaderboard(symbols_list) if not RECORD_ONLY else None
 
     k5 = 2.0 / (5.0 + 1.0)
     k15 = 2.0 / (15.0 + 1.0)
@@ -875,6 +879,8 @@ async def stream_and_track():
                         elif getattr(cand, "is_pm_wash", False):
                             if symbol in wash_live_state:
                                 wash_live_state[symbol]["fired"] = True
+                            triggered_today.add(symbol)
+                        elif cand.direction == "GRADUAL CLIMBER":
                             triggered_today.add(symbol)
                         alerts_found.append((pend["score"], cand))
 
@@ -1260,7 +1266,6 @@ async def stream_and_track():
                 score = (day_gain_pct ** 1.0) * (climb_15m_pct ** 1.6) * (smoothness ** 1.6) * (avg_15m_rvol ** 0.3) * runway_mult * liq_mult * 10.0
                 if score < MIN_SCORE:
                     continue
-                triggered_today.add(symbol)
                 candidate = SpikeAlert(
                     symbol=symbol,
                     timestamp=bar["timestamp"],
@@ -1282,6 +1287,7 @@ async def stream_and_track():
                         "atr_pct": atr_pct_map.get(symbol, 1.0),
                     }
                 else:
+                    triggered_today.add(symbol)
                     alerts_found.append((score, candidate))
         return alerts_found
 
@@ -1569,9 +1575,12 @@ async def stream_and_track():
                 )
                 if entered or alert.symbol in getattr(trader, "open_positions", {}):
                     if entered and late_session:
-                        print(f"[PAPER] Late-start fill {alert.symbol} at {entered.entry_time}", flush=True)
+                        mode_tag = "PAPER" if PAPER_SESSION else "LIVE"
+                        e_time = entered["entry_time"] if isinstance(entered, dict) else entered.entry_time
+                        print(f"[{mode_tag}] Late-start fill {alert.symbol} at {e_time}", flush=True)
                     if entered and getattr(alert, "rising", None):
-                        record_rising_entry(trader.log_file.parent, alert, entered)
+                        log_dir = trader.log_file.parent if hasattr(trader, "log_file") else (BASE_DIR / "logs" / f"live_{today_str}")
+                        record_rising_entry(log_dir, alert, entered)
                     if getattr(alert, "is_top_gainer", False):
                         top_gainer_fired.add(alert.symbol)
                     if getattr(alert, "is_top_loser", False):
@@ -1691,7 +1700,7 @@ async def stream_and_track():
                         cutoff = (now_ - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:00")
                         leaderboard.finalize(cutoff)
                     # Allow two seconds for new-minute ticks across all sockets.
-                    if pending_alerts and (not PAPER_SESSION or now_.second >= 2):
+                    if pending_alerts and (leaderboard is None or now_.second >= 2):
                         batch = list(pending_alerts)
                         pending_alerts.clear()
                         execute_ranked_alerts(batch)

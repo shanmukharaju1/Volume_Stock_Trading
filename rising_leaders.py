@@ -12,7 +12,7 @@ class RisingSignal(NamedTuple):
 
 
 def rising_signal(symbol, trigger, confirmation, ranks, first_top, breadth, prior_entries):
-    """Require five places gained in five minutes and a second close outside the top five."""
+    """Require five places gained in five minutes into the top 15 without an earlier top-five appearance."""
     if prior_entries or not 0.20 <= breadth < 0.50:
         return None
     start = datetime.fromisoformat(trigger)
@@ -20,14 +20,14 @@ def rising_signal(symbol, trigger, confirmation, ranks, first_top, breadth, prio
         return None
     earlier = (start - timedelta(minutes=5)).isoformat(sep=" ")
     first = first_top.get(symbol)
-    if first is not None and datetime.fromisoformat(first) <= datetime.fromisoformat(confirmation):
+    if first is not None and datetime.fromisoformat(first) < start:
         return None
     previous = ranks.get(earlier, {}).get(symbol)
     rank = ranks.get(trigger, {}).get(symbol)
     confirmed = ranks.get(confirmation, {}).get(symbol)
     if previous is None or rank is None or confirmed is None:
         return None
-    if 6 <= rank <= 15 and 6 <= confirmed <= 15 and previous - rank >= 5:
+    if 1 <= rank <= 15 and 1 <= confirmed <= 15 and previous - rank >= 5:
         return RisingSignal(previous, rank, confirmed, breadth)
     return None
 
