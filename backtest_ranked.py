@@ -892,7 +892,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
         pnl_val = ((buy_px - exit_px) if is_short else (exit_px - buy_px)) * qty_shares
         return exit_ts, exit_px, peak_px, pnl_val, reason
 
-    test_rising = current_strategy or replay.rule == "rising"
+    test_rising = current_strategy or (replay is not None and replay.rule == "rising")
     first_top = {}
     rank_at_ts = {}
     for l_ts, l_items in leaderboard_snaps.items():
@@ -1043,9 +1043,9 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             elif a.symbol not in bought_syms:
                 if a.direction == "TOP GAINER SURGE" and len(bought_trades) > 0:
                     std_sec_ok = (
-                        a.rvol >= 8.0
+                        a.rvol >= 4.0
                         and a.price_change_pct <= 9.5
-                        and score >= 500.0
+                        and score >= 400.0
                         and a.current_price >= 100.0
                         and (dtime(10, 15) <= (parse_bar_time(ts) or dtime(10, 0)) <= dtime(13, 15))
                     )
@@ -1250,11 +1250,12 @@ def main():
 
     if pull_today:
         import os
-        candle_url = (getattr(args, "candle_url", None) if "args" in locals() else None) or os.getenv("HDFC_CANDLE_URL", "").strip()
+        from datetime import datetime, timedelta, timezone
+        candle_url = os.getenv("HDFC_CANDLE_URL", "").strip()
         if candle_url:
             try:
                 from historical_loader import pull_historical_to_cache
-                today_str = now_ist().strftime("%Y-%m-%d")
+                today_str = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
                 counts = pull_historical_to_cache(list(sym_to_tok.keys()), today_str, candle_url=candle_url)
                 print(f"[+] API candle pull ({today_str}): added {sum(counts.values())} bars across {len(counts)} symbols.")
             except Exception as exc:
