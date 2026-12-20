@@ -12,22 +12,24 @@ class RisingSignal(NamedTuple):
 
 
 def rising_signal(symbol, trigger, confirmation, ranks, first_top, breadth, prior_entries):
-    """Require five places gained in five minutes into the top 15 without an earlier top-five appearance."""
-    if prior_entries or not 0.20 <= breadth < 0.50:
+    """Allow rising 6..15 leaders (20-50% breadth) or confirmed 1..5 top-five continuation (>=20% breadth)."""
+    if prior_entries or breadth is None or breadth < 0.20:
         return None
     start = datetime.fromisoformat(trigger)
-    if datetime.fromisoformat(confirmation) != start + timedelta(minutes=1):
+    conf_dt = datetime.fromisoformat(confirmation)
+    if conf_dt != start + timedelta(minutes=1):
         return None
     earlier = (start - timedelta(minutes=5)).isoformat(sep=" ")
-    first = first_top.get(symbol)
-    if first is not None and datetime.fromisoformat(first) < start:
-        return None
     previous = ranks.get(earlier, {}).get(symbol)
     rank = ranks.get(trigger, {}).get(symbol)
     confirmed = ranks.get(confirmation, {}).get(symbol)
     if previous is None or rank is None or confirmed is None:
         return None
-    if 1 <= rank <= 15 and 1 <= confirmed <= 15 and previous - rank >= 5:
+    if 0.20 <= breadth < 0.50:
+        first = first_top.get(symbol)
+        if (first is None or datetime.fromisoformat(first) > conf_dt) and 6 <= rank <= 15 and 6 <= confirmed <= 15 and previous - rank >= 5:
+            return RisingSignal(previous, rank, confirmed, breadth)
+    if 1 <= rank <= 5 and 1 <= confirmed <= 5:
         return RisingSignal(previous, rank, confirmed, breadth)
     return None
 
@@ -65,4 +67,4 @@ class ClosedLeaderboard:
 
     def signal(self, symbol, trigger, confirmation, prior_entries):
         return rising_signal(symbol, trigger, confirmation, self.ranks, self.first_top,
-                             self.breadth.get(confirmation, 1.0), prior_entries)
+                             self.breadth.get(confirmation), prior_entries)
