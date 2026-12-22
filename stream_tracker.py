@@ -1606,6 +1606,13 @@ async def stream_and_track():
                 f"| DayGain: {alert.price_change_pct:+6.2f}% | RVOL: {alert.rvol:6.2f}x "
                 f"| Smooth: {alert.buy_ratio:4.0%} | Score: {score:8.2f}{tag_note}"
             )
+            if ENABLE_EXHAUSTION_FILTER:
+                _exh_info = exhaustion_map.get(alert.symbol)
+                if _exh_info and _exh_info[2]:
+                    if alert.symbol not in _exh_logged:
+                        _exh_logged.add(alert.symbol)
+                        print(f"[EXH-SKIP] {alert.symbol} {alert.direction} | {_exh_info[2]}", flush=True)
+                    continue
             display_alert(alert)
             if affordable:
                 if PAPER_SESSION:
