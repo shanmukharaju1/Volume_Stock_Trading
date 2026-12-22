@@ -573,7 +573,7 @@ class PaperTrader:
         print(
             f"\n[{px_lbl} - {reason}] >> {symbol} | Qty: {qty} @ ₹{exit_price:.2f} "
             f"| Gross: ₹{gross_pnl:+,.2f} | Net P&L: ₹{net_pnl:+,.2f} ({ret_pct:+.2f}%) "
-            f"| Day Realized: ₹{self.realized_pnl_today:+,.2f}{halt_msg}\n"
+            f"| Day Net: ₹{self.realized_net_today:+,.2f} (Gross: ₹{self.realized_pnl_today:+,.2f}){halt_msg}\n"
         )
 
     def update_price(self, symbol: str, current_price: float, timestamp: str, is_bar_close: bool = True):
@@ -625,7 +625,7 @@ class PaperTrader:
             self._exit_position(symbol, current_price, timestamp, f"{'WASH_SL' if getattr(pos, 'is_pm_wash', False) else ('GAP_SL' if pos.is_early_gap else 'ATR_SL')}(-{pos_sl_pct:.2f}%)")
             return
 
-        # 1c. -₹1,500 Hard Daily Loss Cap (tick-level MTM + realized)
+        # 1c. Hard Daily Loss Cap (tick-level gross MTM + realized)
         if self.max_daily_loss_inr and total_day_pnl <= -self.max_daily_loss_inr:
             self._exit_position(symbol, current_price, timestamp, f"MAX_LOSS(-₹{self.max_daily_loss_inr:,.0f})")
             return

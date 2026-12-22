@@ -1615,24 +1615,37 @@ async def stream_and_track():
                     continue
             display_alert(alert)
             if affordable:
+                _mode_tag = "PAPER" if PAPER_SESSION else "LIVE"
                 if PAPER_SESSION:
-                    stamp = datetime.fromisoformat(alert.timestamp)
-                    elapsed = (now_t.replace(tzinfo=None) - stamp).total_seconds()
+                    stamp = datetime.fromisoformat(alert.timestamp).replace(tzinfo=None)
+                    _now_naive = now_t.replace(tzinfo=None)
+                    elapsed = (_now_naive - stamp).total_seconds()
                     ready = has_entry_history(
                         seen_minutes.get(alert.symbol, ()), minute_number(stamp), alert.direction,
                         late=late_session, confirmed=CONFIRM_1BAR,
                     )
+                    _ls = last_seen.get(alert.symbol)
+                    _ls_naive = _ls.replace(tzinfo=None) if _ls is not None else None
                     if (not 60 <= elapsed < 120 or not ready
-                            or alert.symbol not in last_seen
-                            or last_seen[alert.symbol].replace(tzinfo=None) < stamp + timedelta(minutes=1)
-                            or (now_t-last_seen[alert.symbol]).total_seconds() > 5):
-                        print(f"[PAPER] Skipped {alert.symbol} due to a gap or stale quote.")
+                            or _ls_naive is None
+                            or _ls_naive < stamp + timedelta(minutes=1)
+                            or (_now_naive - _ls_naive).total_seconds() > 5):
+                        print(f"[PAPER] Skipped {alert.symbol} due to a gap or stale quote.", flush=True)
                         continue
+                if (getattr(alert, "is_short_orl", False) or getattr(alert, "is_top_loser", False)
+                        or alert.direction not in {"OPENING GAP SURGE", "GRADUAL CLIMBER",
+                                                    "TOP GAINER SURGE", "PM WASHOUT RECLAIM"}):
+                    print(f"[{_mode_tag}] Skipped {alert.symbol} due to blocked direction ({alert.direction}).", flush=True)
+                    continue
+                _fill_px = last_ltp.get(alert.symbol, alert.current_price)
+                if not _fill_px or not math.isfinite(_fill_px) or not (0 < _fill_px <= MAX_ENTRY_PRICE):
+                    print(f"[{_mode_tag}] Skipped {alert.symbol} due to invalid/capped fill price ({_fill_px}).", flush=True)
+                    continue
                 if getattr(alert, "rising", None) and trader.trades_today:
                     continue
                 entered = trader.evaluate_entry(
                     alert,
-                    fill_price=last_ltp.get(alert.symbol, alert.current_price),
+                    fill_price=_fill_px,
                     fill_time=now_t.strftime("%Y-%m-%d %H:%M:%S"),
                     is_exc=bool(getattr(alert, "is_exc", False)),
                 )
@@ -1713,6 +1726,7 @@ async def stream_and_track():
                         for held in list(trader.open_positions):
                             if held in last_seen and last_seen[held].time() >= dtime(15, 29):
                                 trader.close_all_positions(current_prices=last_ltp, reason="EOD_1529_EXIT")
+                                break
 
                     else:
                         trader.close_all_positions(current_prices=last_ltp, reason="EOD_1529_EXIT")
