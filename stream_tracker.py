@@ -1616,22 +1616,21 @@ async def stream_and_track():
             display_alert(alert)
             if affordable:
                 _mode_tag = "PAPER" if PAPER_SESSION else "LIVE"
-                if PAPER_SESSION:
-                    stamp = datetime.fromisoformat(alert.timestamp).replace(tzinfo=None)
-                    _now_naive = now_t.replace(tzinfo=None)
-                    elapsed = (_now_naive - stamp).total_seconds()
-                    ready = has_entry_history(
-                        seen_minutes.get(alert.symbol, ()), minute_number(stamp), alert.direction,
-                        late=late_session, confirmed=CONFIRM_1BAR,
-                    )
-                    _ls = last_seen.get(alert.symbol)
-                    _ls_naive = _ls.replace(tzinfo=None) if _ls is not None else None
-                    if (not 60 <= elapsed < 120 or not ready
-                            or _ls_naive is None
-                            or _ls_naive < stamp + timedelta(minutes=1)
-                            or (_now_naive - _ls_naive).total_seconds() > 5):
-                        print(f"[PAPER] Skipped {alert.symbol} due to a gap or stale quote.", flush=True)
-                        continue
+                stamp = datetime.fromisoformat(alert.timestamp).replace(tzinfo=None)
+                _now_naive = now_t.replace(tzinfo=None)
+                elapsed = (_now_naive - stamp).total_seconds()
+                ready = has_entry_history(
+                    seen_minutes.get(alert.symbol, ()), minute_number(stamp), alert.direction,
+                    late=late_session, confirmed=CONFIRM_1BAR,
+                )
+                _ls = last_seen.get(alert.symbol)
+                _ls_naive = _ls.replace(tzinfo=None) if _ls is not None else None
+                if (not 60 <= elapsed < 120 or not ready
+                        or _ls_naive is None
+                        or _ls_naive < stamp + timedelta(minutes=1)
+                        or (_now_naive - _ls_naive).total_seconds() > 5):
+                    print(f"[{_mode_tag}] Skipped {alert.symbol} due to a gap or stale quote.", flush=True)
+                    continue
                 if (getattr(alert, "is_short_orl", False) or getattr(alert, "is_top_loser", False)
                         or alert.direction not in {"OPENING GAP SURGE", "GRADUAL CLIMBER",
                                                     "TOP GAINER SURGE", "PM WASHOUT RECLAIM"}):

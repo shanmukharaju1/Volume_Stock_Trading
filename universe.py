@@ -20,7 +20,7 @@ EXCLUDED_SYMBOLS = {"ICICIPRULI", "TATAMOTORS_DVR"}
 # Direct high-momentum watchlist additions
 CUSTOM_ADDITIONS = [
     "SHAKTIPUMP", "OLAELEC", "PPLPHARMA", "ZEEL",
-    "SUZLON", "IREDA", "ZOMATO", "JIOFIN", "CDSL"
+    "SUZLON", "IREDA", "JIOFIN", "CDSL"
 ]
 
 HEADERS = {
