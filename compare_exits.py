@@ -20,8 +20,8 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
     """Apply prior peaks only. A stop takes precedence over an intrabar target."""
     gap = -100 < atr < 0
     wash = -200 < atr <= -100
-    stop_pct = abs(atr) if gap else abs(atr) - 100 if wash else min(max(1.5 * atr, .90), 2)
-    trail = min(max(1.2 * atr, 2), 2.5)
+    stop_pct = abs(atr) if gap else abs(atr) - 100 if wash else min(max(1.2 * atr, .75), 1.5)
+    trail = min(max(1.2 * atr, 1.5), 2.0)
     peak = entry
     for i in range(start, 375):
         bar = bars[i]
@@ -54,7 +54,7 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
                 floor = stalled_breakout_floor(entry, peak, held, peak_fraction=threshold)
                 if floor:
                     stops.append((floor, "STALL_60M"))
-            if gain >= 2:
+            if gain >= 1.5:
                 stops.append((entry * 1.0035, "BE"))
             if held >= 60 and gain >= 2:
                 lock = max(1.2, .75 * gain if gain >= 2.5 else 0)

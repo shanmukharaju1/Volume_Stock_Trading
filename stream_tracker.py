@@ -51,7 +51,7 @@ PER_TRADE_TP_PCT = 7.5
 
 # Combo A Strategy Thresholds (09:16 Gap <= +9.0% + 09:42-12:30 Staircase)
 ENABLE_OPENING_GAP = False
-ENABLE_GAP_0916 = True
+ENABLE_GAP_0916 = False
 GAP_0916_MAX_DAY_GAIN_PCT = 9.0
 MIN_MARKET_BREADTH_PCT = 0.50
 EARLY_MIN_MARKET_BREADTH_PCT = 0.45
@@ -106,7 +106,7 @@ MAX_VWAP_EXT_PCT = 99.0
 MAX_ENTRY_PRICE = 15000.0
 MIN_SCORE = 165.0
 STOP_LOSS_PCT = 1.5
-BREAKEVEN_ACTIVATE_PCT = 2.0
+BREAKEVEN_ACTIVATE_PCT = 1.5
 TRAIL_ACTIVATE_PCT = 4.0
 TRAIL_DROP_PCT = 2.0
 PROGRESSIVE_TRAIL_ACTIVATE_PCT = 6.0
@@ -115,12 +115,12 @@ TIME_STOP_MINUTES = 0
 TIME_STOP_MIN_PEAK_PCT = 0.5
 # Combo 7C: Jesse ATR14 Stops/Trail + Freqtrade Time-Decay ROI + 5-Min HTF Filter
 ATR_PERIOD = 14
-ATR_SL_MULT = 1.5
-ATR_SL_MIN_PCT = 0.9
-ATR_SL_MAX_PCT = 2.0
+ATR_SL_MULT = 1.2
+ATR_SL_MIN_PCT = 0.75
+ATR_SL_MAX_PCT = 1.5
 ATR_TRAIL_MULT = 1.2
-ATR_TRAIL_MIN_PCT = 2.0
-ATR_TRAIL_MAX_PCT = 2.5
+ATR_TRAIL_MIN_PCT = 1.5
+ATR_TRAIL_MAX_PCT = 2.0
 DECAY_ROI_1_BARS = 60
 DECAY_ROI_1_PEAK_PCT = 2.0
 DECAY_ROI_1_LOCK_PCT = 1.2
@@ -128,7 +128,13 @@ DECAY_ROI_1_PEAK_FRAC = 0.75    # Peak-scaled 60m lock: max(1.2%, 55% of peak ga
 VOL_TOP5_BYPASS_MIN_BREADTH = 0.25  # Allow Top-5 NSE Gainer [VOL] breakouts when breadth >= 25%
 ENABLE_P8_CATALYST = True
 ENABLE_STAIR_SLEEVE = False
-ENABLE_BREADTH_SECTOR_SIZING = True
+from exhaustion_filter import build_prior_exhaustion_map
+ENABLE_BREADTH_SECTOR_SIZING = False
+ENABLE_EXHAUSTION_FILTER = True
+MAX_PRIOR_DAY_OC_PCT = 4.0
+MAX_PRIOR_2SESS_CC_PCT = 6.0
+exhaustion_map: dict = {}
+_exh_logged: set = set()
 BREADTH_SLOPE15_HALF_THRESHOLD = -0.02
 BREADTH_SECTOR_SLOT_MULT = 0.5
 DECAY_ROI_2_BARS = 0
@@ -279,6 +285,13 @@ class SessionTrader(PaperTrader):
             return None
         if not fill_price or not (0 < fill_price <= MAX_ENTRY_PRICE):
             return None
+        if ENABLE_EXHAUSTION_FILTER:
+            _exh_info = exhaustion_map.get(alert.symbol)
+            if _exh_info and _exh_info[2]:
+                if alert.symbol not in _exh_logged:
+                    _exh_logged.add(alert.symbol)
+                    print(f"[EXH-SKIP] {alert.symbol} {alert.direction} | {_exh_info[2]}", flush=True)
+                return None
         result = super().evaluate_entry(alert, fill_price, fill_time, is_exc)
         if result:
             size_note = " | half-size first TOP" if self.trades_today == 1 and alert.direction == "TOP GAINER SURGE" else ""
@@ -618,6 +631,49 @@ async def stream_and_track():
         raise SystemExit(f"InvestRight warm-up failed ({type(exc).__name__}). Check auth.py and network.") from None
     if PAPER_SESSION and not prev_close_map:
         print("[!] No HDFC reference prices. Recording will continue. Entries require a previous close.")
+    exhaustion_map.clear()
+    _exh_logged.clear()
+    if not RECORD_ONLY and ENABLE_EXHAUSTION_FILTER:
+        _exh_map, _exh_meta = build_prior_exhaustion_map(
+            historical_data, today_str,
+            max_oc_pct=MAX_PRIOR_DAY_OC_PCT,
+            max_2sess_cc_pct=MAX_PRIOR_2SESS_CC_PCT,
+        )
+        if len(_exh_meta["prior_dates"]) < 3 or len(_exh_map) < 600:
+            print(
+                f"[!] preload_intraday_history gave {len(_exh_meta['prior_dates'])} prior day(s) / {len(_exh_map)} syms "
+                f"({_exh_meta['prior_dates']}); loading exhaustion stats from hdfc_history_cache.pkl...",
+                flush=True,
+            )
+            _cache_file = BASE_DIR / "hdfc_history_cache.pkl"
+            if _cache_file.exists():
+                import gc as _gc
+                import pickle as _pkl
+                with _cache_file.open("rb") as _cf:
+                    _raw_exh_cache = _pkl.load(_cf)
+                _exh_map, _exh_meta = build_prior_exhaustion_map(
+                    _raw_exh_cache, today_str,
+                    max_oc_pct=MAX_PRIOR_DAY_OC_PCT,
+                    max_2sess_cc_pct=MAX_PRIOR_2SESS_CC_PCT,
+                )
+                del _raw_exh_cache
+                _gc.collect()
+        exhaustion_map.update(_exh_map)
+        print(
+            f"[*] Exhaustion filter ON (OC>={MAX_PRIOR_DAY_OC_PCT:.1f}% or 2sCC>={MAX_PRIOR_2SESS_CC_PCT:.1f}%): "
+            f"{_exh_meta['blocked']}/{len(exhaustion_map)} blocked | prior_dates={_exh_meta['prior_dates']} "
+            f"| missing_p1={_exh_meta.get('missing_p1', 0)} | ignored_mock={len(_exh_meta.get('ignored_mock_dates', []))}",
+            flush=True,
+        )
+        if len(exhaustion_map) < 600:
+            print(f"[!] WARNING: Exhaustion map only covers {len(exhaustion_map)} symbols!", flush=True)
+        if _exh_meta["prior_dates"]:
+            from datetime import date as _date
+            _exh_gap_days = (_date.fromisoformat(str(today_str)[:10]) - _date.fromisoformat(_exh_meta["prior_dates"][-1])).days
+            if _exh_gap_days > 5:
+                print(f"[!] WARNING: Exhaustion p1 ({_exh_meta['prior_dates'][-1]}) is {_exh_gap_days} days old — pull cache before live!", flush=True)
+        else:
+            print("[!] WARNING: Exhaustion map has 0 prior trading dates — filter will fail open!", flush=True)
     last_seen = {}
     seen_minutes = {}
     # Use the first market quote, since even an on-time launch can connect late.
@@ -1586,10 +1642,11 @@ async def stream_and_track():
                     if getattr(alert, "is_top_loser", False):
                         top_loser_fired.add(alert.symbol)
 
-    def persist_completed(now):
+    def persist_completed(now, flush: bool = True):
         for symbol, bars in builder.sweep(now):
             append_live_bars(symbol, bars)
-        flush_hdfc_cache()
+        if flush:
+            flush_hdfc_cache()
 
     async def housekeeping():
         global _last_hb_mono
@@ -1621,7 +1678,7 @@ async def stream_and_track():
                         shutdown.set()
                         return
                     if t >= MARKET_OPEN:
-                        persist_completed(now_)
+                        persist_completed(now_, flush=False)
                     beat += 1
                     if beat % 120 == 0:
                         active = sum(st["ticks"] > 0 for st in builder.state.values())
@@ -1706,8 +1763,6 @@ async def stream_and_track():
                         execute_ranked_alerts(batch)
 
                 beat += 1
-                if beat % 40 == 0:
-                    flush_hdfc_cache()
                 _hb_now = time.monotonic()
                 if _hb_now - _last_hb_mono >= 10.0:
                     _last_hb_mono = _hb_now
@@ -1879,7 +1934,6 @@ async def stream_and_track():
             symbols = (tok_to_sym[str(k)] for k in conn_tokens)
             for sym, completed in builder.disconnect(symbols, now_ist()):
                 append_live_bars(sym, completed)
-            flush_hdfc_cache()
 
         sub_batches = [conn_tokens[i:i + 20] for i in range(0, len(conn_tokens), 20)]
         while not shutdown.is_set():
@@ -1951,7 +2005,7 @@ def check():
         def example(sym):
             return SpikeAlert(sym,ts,100,1000,250,4,4,True,"TOP GAINER SURGE",atr_pct=0.4)
         one = test.evaluate_entry(example("DEMO_A"),100,ts)
-        if not one or one.initial_quantity != int((test.slot_amount * 0.5) // one.entry_price):
+        if not one or one.initial_quantity != int(test.slot_amount // one.entry_price):
             raise RuntimeError("First TOP position size check failed")
         if test.evaluate_entry(example("DEMO_B"),100,ts):
             raise RuntimeError("Single-position check failed")

@@ -100,7 +100,7 @@ def _day(ts: str) -> str:
 
 def first_top_budget(slot: float, direction: str, prior_entries: int) -> float:
     """Reduce only the first filled trade of a session when it is a TOP breakout."""
-    return slot * 0.5 if prior_entries == 0 and direction == "TOP GAINER SURGE" else slot
+    return slot * 1.0 if prior_entries == 0 and direction == "TOP GAINER SURGE" else slot
 
 
 def stalled_breakout_floor(entry: float, peak: float, held_minutes: int, *,

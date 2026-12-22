@@ -43,7 +43,7 @@ END_DATE = None
 
 # Sleeves: 09:16 Opening Gap (<= +9.0% DayGain) + 09:42-12:30 Staircase
 ENABLE_OPENING_GAP = False
-ENABLE_GAP_0916 = True
+ENABLE_GAP_0916 = False
 GAP_0916_MAX_DAY_GAIN_PCT = 9.0
 
 MIN_MARKET_BREADTH_PCT = 0.50
@@ -101,7 +101,7 @@ MIN_SCORE = 165.0
 
 # ATR14 Stops, Breakeven Lock, Progressive Trail & 5m HTF Filter
 STOP_LOSS_PCT = 1.5
-BREAKEVEN_ACTIVATE_PCT = 2.0
+BREAKEVEN_ACTIVATE_PCT = 1.5
 TRAIL_ACTIVATE_PCT = 4.0
 TRAIL_DROP_PCT = 2.0
 PROGRESSIVE_TRAIL_ACTIVATE_PCT = 6.0
@@ -110,12 +110,12 @@ TIME_STOP_MINUTES = 0
 TIME_STOP_MIN_PEAK_PCT = 0.5
 
 ATR_PERIOD = 14
-ATR_SL_MULT = 1.5
-ATR_SL_MIN_PCT = 0.9
-ATR_SL_MAX_PCT = 2.0
+ATR_SL_MULT = 1.2
+ATR_SL_MIN_PCT = 0.75
+ATR_SL_MAX_PCT = 1.5
 ATR_TRAIL_MULT = 1.2
-ATR_TRAIL_MIN_PCT = 2.0
-ATR_TRAIL_MAX_PCT = 2.5
+ATR_TRAIL_MIN_PCT = 1.5
+ATR_TRAIL_MAX_PCT = 2.0
 
 DECAY_ROI_1_BARS = 60
 DECAY_ROI_1_PEAK_PCT = 2.0
@@ -125,7 +125,11 @@ VOL_TOP5_BYPASS_MIN_BREADTH = 0.25  # Allow Top-5 NSE Gainer [VOL] breakouts whe
 ENABLE_P8_CATALYST = True
 ENABLE_STAIR_SLEEVE = False
 ENABLE_STANDALONE_TOP_SLEEVE = False
-ENABLE_BREADTH_SECTOR_SIZING = True
+from exhaustion_filter import get_cached_exhaustion_map
+ENABLE_BREADTH_SECTOR_SIZING = False
+ENABLE_EXHAUSTION_FILTER = True
+MAX_PRIOR_DAY_OC_PCT = 4.0
+MAX_PRIOR_2SESS_CC_PCT = 6.0
 BREADTH_SLOPE15_HALF_THRESHOLD = -0.02
 BREADTH_SECTOR_SLOT_MULT = 0.5
 DECAY_ROI_2_BARS = 0
@@ -1084,6 +1088,18 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                         elif eff_slot > _a3_cap:
                             eff_slot = _a3_cap
                             a3_capped = True
+                if ENABLE_EXHAUSTION_FILTER:
+                    _exh_src = eod_source_data if eod_source_data is not None else historical_data
+                    _exh_map = get_cached_exhaustion_map(
+                        _exh_src, target_date,
+                        max_oc_pct=MAX_PRIOR_DAY_OC_PCT,
+                        max_2sess_cc_pct=MAX_PRIOR_2SESS_CC_PCT,
+                    )
+                    _exh_info = _exh_map.get(a.symbol)
+                    if _exh_info and _exh_info[2]:
+                        if verbose:
+                            print(f"  #{rank_idx:<2} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f}  --> [SKIPPED: {_exh_info[2]}]")
+                        continue
                 buy_ts, buy_price = ts, a.current_price
                 if replay is not None:
                     trade = replay.simulate(a, ts, eff_slot, atr_val, day_loss_cap + realized_pnl_today,
@@ -1394,5 +1410,285 @@ def main():
         run_session(all_dates[-1], True)
 
 
+def sync_yahoo_to_cache(cache_path: str = "hdfc_history_cache.pkl", target_days: list[str] | None = None) -> None:
+    """Gap-fill missing 1m bars from Yahoo Finance into hdfc_history_cache.pkl without overwriting live WS bars."""
+    import math
+    import os
+    import pickle
+    import shutil
+    import time
+    from collections import defaultdict
+    from datetime import date, datetime, timedelta, timezone
+    from pathlib import Path
+
+    import pandas as pd
+    import yfinance as yf
+
+    cp = Path(cache_path)
+    if not cp.exists():
+        raise SystemExit(f"Cache file not found: {cp}")
+
+    size_bytes = cp.stat().st_size
+    free_bytes = shutil.disk_usage(cp.parent if str(cp.parent) else ".").free
+    if free_bytes < size_bytes * 1.25:
+        raise SystemExit(
+            f"Need ~{size_bytes * 1.25 / 1e9:.2f} GB free disk for atomic write; "
+            f"have {free_bytes / 1e9:.2f} GB."
+        )
+
+    now_ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    today_str = now_ist.date().isoformat()
+    now_hm = now_ist.strftime("%H:%M")
+    cutoff = (now_ist.date() - timedelta(days=29)).isoformat()
+
+    print(f"[*] Loading {cp} ({size_bytes / (1024 ** 2):,.1f} MB)...")
+    with cp.open("rb") as f:
+        cache = pickle.load(f)
+
+    symbols = sorted(cache.keys())
+    rank = {"HDFC_INVESTRIGHT_WS": 3, "LEGACY": 2, "YAHOO_RESEARCH": 1, "YAHOO_BACKFILL": 0}
+    dedup_fixed = 0
+    for sym in symbols:
+        bars = cache[sym]
+        best = {}
+        prev_ts = ""
+        need_clean = False
+        for b in bars:
+            ts = str(b.get("timestamp", ""))
+            if not ts:
+                need_clean = True
+                continue
+            if ts < prev_ts:
+                need_clean = True
+            prev_ts = ts
+            if ts in best:
+                need_clean = True
+                if rank.get(b.get("source") or "LEGACY", 0) > rank.get(best[ts].get("source") or "LEGACY", 0):
+                    best[ts] = b
+            else:
+                best[ts] = b
+        if need_clean:
+            cache[sym] = [best[k] for k in sorted(best.keys())]
+            dedup_fixed += 1
+
+    ws_before = sum(1 for s in symbols for b in cache[s] if b.get("source") == "HDFC_INVESTRIGHT_WS")
+    bars_before = sum(len(cache[s]) for s in symbols)
+
+    def scan_coverage(store):
+        stats = defaultdict(dict)
+        for s in symbols:
+            for b in store.get(s, ()):
+                ts = str(b.get("timestamp", ""))
+                if len(ts) < 16 or " " not in ts:
+                    continue
+                d, hm = ts[:10], ts[11:16]
+                if not ("09:15" <= hm <= "15:29"):
+                    continue
+                idx = (int(hm[:2]) - 9) * 60 + (int(hm[3:5]) - 15)
+                rec = stats[d].get(s)
+                if rec is None:
+                    rec = [0, 0, 0, [None] * 30]
+                    stats[d][s] = rec
+                rec[0] += 1
+                if idx == 1:
+                    rec[1] = 1
+                elif idx == 374:
+                    rec[2] = 1
+                if idx >= 345:
+                    rec[3][idx - 345] = float(b.get("volume", 0) or 0)
+        summary = {}
+        for d, smap in stats.items():
+            ns = len(smap)
+            c16 = sum(r[1] for r in smap.values())
+            c29 = sum(r[2] for r in smap.values())
+            l30 = sum(1 for r in smap.values() if all(x is not None for x in r[3]) and sum(r[3]) > 0)
+            med = int(pd.Series([r[0] for r in smap.values()]).median()) if ns else 0
+            counts = {s: smap[s][0] for s in symbols if s in smap}
+            summary[d] = (ns, c16, c29, l30, med, counts)
+        return summary
+
+    before = scan_coverage(cache)
+    if target_days:
+        targets = sorted(set(target_days))
+    else:
+        targets = []
+        for d in sorted(before.keys()):
+            if d < cutoff:
+                continue
+            ns, c16, c29, l30, med, _ = before[d]
+            if ns < len(symbols) - 5 or c16 < 720 or c29 < 720 or l30 < 720 or med < 365:
+                targets.append(d)
+        if now_ist.weekday() < 5 and now_hm >= "09:16" and today_str not in targets:
+            targets.append(today_str)
+        targets.sort()
+
+    if today_str in targets and now_hm < "15:45":
+        print("[!] Note: Yahoo NSE 1m bars lag ~15 min; run after 15:45 IST for final 15:29 bars.")
+
+    print(f"[*] Yahoo pull targets ({len(targets)}): {targets}")
+    if dedup_fixed:
+        print(f"[*] Cleaned duplicate/unsorted timestamps on {dedup_fixed} symbol(s).")
+
+    def fetch_day(day_str: str, req_syms: list[str]) -> dict[str, list[dict]]:
+        end_str = (date.fromisoformat(day_str) + timedelta(days=1)).isoformat()
+        out_map = {}
+        failed = []
+        batch_size = 40
+        t0 = time.perf_counter()
+        for i in range(0, len(req_syms), batch_size):
+            batch = req_syms[i : i + batch_size]
+            tickers = [f"{s}.NS" for s in batch]
+            try:
+                df = yf.download(
+                    tickers,
+                    start=day_str,
+                    end=end_str,
+                    interval="1m",
+                    auto_adjust=False,
+                    group_by="ticker",
+                    threads=True,
+                    progress=False,
+                )
+            except Exception as exc:
+                print(f"    [!] {day_str} batch {i // batch_size + 1} error: {exc}")
+                failed.extend(batch)
+                continue
+            if df is None or df.empty:
+                failed.extend(batch)
+                continue
+
+            is_multi = isinstance(df.columns, pd.MultiIndex)
+            lvl0 = set(df.columns.get_level_values(0)) if is_multi else set()
+            for sym in batch:
+                tkr = f"{sym}.NS"
+                if is_multi:
+                    if tkr not in lvl0:
+                        failed.append(sym)
+                        continue
+                    sub = df[tkr]
+                else:
+                    if len(batch) != 1:
+                        continue
+                    sub = df
+                if sub.empty or not {"Open", "High", "Low", "Close"}.issubset(sub.columns):
+                    failed.append(sym)
+                    continue
+                idx = sub.index
+                if getattr(idx, "tz", None) is not None:
+                    idx = idx.tz_convert("Asia/Kolkata").tz_localize(None)
+                opens = sub["Open"].to_numpy()
+                highs = sub["High"].to_numpy()
+                lows = sub["Low"].to_numpy()
+                closes = sub["Close"].to_numpy()
+                vols = sub["Volume"].to_numpy() if "Volume" in sub.columns else [0] * len(sub)
+                rows = []
+                for ts, o, h, l, c, v in zip(idx, opens, highs, lows, closes, vols):
+                    ds = ts.strftime("%Y-%m-%d")
+                    hm = ts.strftime("%H:%M")
+                    if ds != day_str or not ("09:15" <= hm <= "15:29"):
+                        continue
+                    if any(pd.isna(x) or not math.isfinite(float(x)) or float(x) <= 0 for x in (o, h, l, c)):
+                        continue
+                    of, hf, lf, cf = round(float(o), 2), round(float(h), 2), round(float(l), 2), round(float(c), 2)
+                    vals = (of, hf, lf, cf)
+                    hf, lf = max(vals), min(vals)
+                    vf = 0 if (pd.isna(v) or not math.isfinite(float(v))) else max(int(round(float(v))), 0)
+                    if ds == today_str and now_hm < "15:45" and vf == 0 and of == hf == lf == cf:
+                        continue
+                    rows.append({
+                        "timestamp": f"{ds} {hm}:00",
+                        "open": of, "high": hf, "low": lf, "close": cf,
+                        "volume": vf, "source": "YAHOO_BACKFILL",
+                    })
+                if rows:
+                    out_map[sym] = rows
+                else:
+                    failed.append(sym)
+            if len(req_syms) > batch_size:
+                time.sleep(0.35)
+        print(
+            f"    {day_str}: fetched {len(out_map)}/{len(req_syms)} syms "
+            f"in {time.perf_counter() - t0:.1f}s (no-data/err: {len(failed)})",
+            flush=True,
+        )
+        if failed and len(failed) <= 15:
+            print(f"    missing/err syms: {sorted(set(failed))}")
+        return out_map
+
+    existing_ts = {s: {str(b["timestamp"]) for b in cache[s]} for s in symbols}
+    touched = set()
+    total_added = 0
+
+    for d in targets:
+        if d < cutoff:
+            print(f"[!] Skipping {d}: older than Yahoo ~30-day 1m window (cutoff {cutoff}).")
+            continue
+        counts = before.get(d, (0, 0, 0, 0, 0, {}))[5]
+        need_syms = [s for s in symbols if counts.get(s, 0) < 375]
+        if not need_syms:
+            print(f"[*] {d}: already 375/375 for all {len(symbols)} symbols.")
+            continue
+        print(f"[*] Syncing {d} ({len(need_syms)} symbols below 375 bars)...")
+        fetched = fetch_day(d, need_syms)
+        day_added = 0
+        day_syms = 0
+        for sym, new_bars in fetched.items():
+            seen = existing_ts[sym]
+            to_add = []
+            for b in new_bars:
+                ts = b["timestamp"]
+                if ts not in seen:
+                    to_add.append(b)
+                    seen.add(ts)
+            if to_add:
+                cache[sym].extend(to_add)
+                touched.add(sym)
+                day_added += len(to_add)
+                day_syms += 1
+        total_added += day_added
+        print(f"    [+] Added {day_added:,} missing bars across {day_syms} symbols for {d}")
+
+    for sym in touched:
+        cache[sym].sort(key=lambda b: str(b.get("timestamp", "")))
+
+    ws_after = sum(1 for s in symbols for b in cache[s] if b.get("source") == "HDFC_INVESTRIGHT_WS")
+    bars_after = sum(len(cache[s]) for s in symbols)
+    assert ws_after == ws_before, f"HDFC_INVESTRIGHT_WS count changed: {ws_before} -> {ws_after}"
+    assert bars_after == bars_before + total_added, f"Unexpected bar count: {bars_before}+{total_added} != {bars_after}"
+
+    if total_added == 0 and dedup_fixed == 0:
+        print("[+] Cache already clean and up to date; no rewrite needed.\n")
+        return
+
+    after = scan_coverage(cache)
+    print("\n=== Cache Coverage Before -> After ===")
+    for d in targets:
+        if d < cutoff:
+            continue
+        b_ns, b16, b29, bl30, bmed, _ = before.get(d, (0, 0, 0, 0, 0, {}))
+        if d not in after:
+            print(f"  {d}: no data (holiday/unavailable)")
+            continue
+        a_ns, a16, a29, al30, amed, _ = after[d]
+        print(f"  {d}: syms {b_ns}->{a_ns} | 09:16 {b16}->{a16} | 15:29 {b29}->{a29} | last30 {bl30}->{al30} | med {bmed}->{amed}")
+
+    tmp_path = cp.with_suffix(".pkl.tmp")
+    print(f"[*] Writing {cp} atomically (WS intact: {ws_after:,}, +{total_added:,} bars)...")
+    try:
+        with tmp_path.open("wb") as f:
+            pickle.dump(cache, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, cp)
+        print(f"[+] Saved {cp} ({cp.stat().st_size / (1024 ** 2):,.1f} MB)\n")
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 if __name__ == "__main__":
+    import sys as _sys
+    if len(_sys.argv) >= 2 and _sys.argv[1].lower() in ("pull", "sync", "--pull"):
+        _days = [a for a in _sys.argv[2:] if len(a) == 10 and a[4] == "-" and a[7] == "-"]
+        sync_yahoo_to_cache(target_days=_days or None)
+        _sys.argv = [_sys.argv[0], "all"]
+
     main()
