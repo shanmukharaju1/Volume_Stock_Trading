@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Optional, Dict
 from config import now_ist
 
+FULL_CONFIRMATION_SCALE = True      # P2: deploy full 1.0x slot on wide-bar confirmations (fixed 1L)
+
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_TRADES_LOG = BASE_DIR / "paper_trades.csv"
 DEFAULT_STATE_FILE = BASE_DIR / "paper_state.json"
@@ -92,6 +94,7 @@ class PaperPosition:
     is_short: bool = False
     trough_price: float = 0.0
     is_exc: bool = False
+    is_htf: bool = False
 
 
 def _day(ts: str) -> str:
@@ -99,7 +102,7 @@ def _day(ts: str) -> str:
 
 
 def first_top_budget(slot: float, direction: str, prior_entries: int) -> float:
-    """Reduce only the first filled trade of a session when it is a TOP breakout."""
+    """Return first-trade TOP breakout budget (currently 1.0x slot)."""
     return slot * 1.0 if prior_entries == 0 and direction == "TOP GAINER SURGE" else slot
 
 
@@ -238,10 +241,12 @@ class PaperTrader:
         self.current_day = now_ist().strftime("%Y-%m-%d")
         self.trades_today = 0
         self.short_trades_today = 0
+        self.htf_trades_today = 0
         self.max_sl_per_day = int(max_sl_per_day)
         self.sl_today = 0
         self.day_sl = {}
         self.day_shorts = {}
+        self.day_htf = {}
         self.day_traded_syms = {}
         self.traded_syms_today = set()
         self.max_short_trades_per_day = 2
@@ -271,6 +276,7 @@ class PaperTrader:
             self._sync_compounded_limits()
             self.trades_today = self.day_trades.get(day_str, 0)
             self.short_trades_today = self.day_shorts.get(day_str, 0)
+            self.htf_trades_today = self.day_htf.get(day_str, 0)
             self.sl_today = self.day_sl.get(day_str, 0)
             self.traded_syms_today = set(self.day_traded_syms.get(day_str, []))
             self.realized_pnl_today = self.day_pnl.get(day_str, 0.0)
@@ -310,6 +316,7 @@ class PaperTrader:
             "day_trades": self.day_trades,
             "day_sl": self.day_sl,
             "day_shorts": self.day_shorts,
+            "day_htf": self.day_htf,
             "day_traded_syms": self.day_traded_syms,
             "stopouts": self.stopouts,
             "positions": {s: asdict(p) for s, p in self.open_positions.items()},
@@ -331,6 +338,7 @@ class PaperTrader:
             self.day_trades = data.get("day_trades", {})
             self.day_sl = data.get("day_sl", {})
             self.day_shorts = data.get("day_shorts", {})
+            self.day_htf = data.get("day_htf", {})
             self.day_traded_syms = data.get("day_traded_syms", {})
             self.stopouts = data.get("stopouts", {})
             self.open_positions = {
@@ -341,6 +349,7 @@ class PaperTrader:
             self._sync_compounded_limits()
             self.trades_today = int(self.day_trades.get(today_str, 0))
             self.short_trades_today = int(self.day_shorts.get(today_str, 0))
+            self.htf_trades_today = int(self.day_htf.get(today_str, 0))
             self.sl_today = int(self.day_sl.get(today_str, 0))
             self.traded_syms_today = set(self.day_traded_syms.get(today_str, []))
             self.realized_pnl_today = float(self.day_pnl.get(today_str, 0.0))
@@ -390,6 +399,8 @@ class PaperTrader:
 
     def evaluate_entry(self, alert, fill_price: Optional[float] = None,
                        fill_time: Optional[str] = None, is_exc: bool = False) -> Optional[PaperPosition]:
+        if FULL_CONFIRMATION_SCALE and getattr(alert, 'confirmation_scale', 0.0) > 0:
+            alert.confirmation_scale = 1.0
         symbol = alert.symbol
         if symbol in self.open_positions or symbol in self.traded_syms_today:
             return None
@@ -407,6 +418,7 @@ class PaperTrader:
             return None
         is_early_gap = bool(getattr(alert, "is_early_gap", False))
         is_pm_wash = bool(getattr(alert, "is_pm_wash", False))
+        is_htf = bool(getattr(alert, "is_htf", False) or getattr(alert, "direction", "") == "HIGH TIGHT FLAG")
         is_short = bool(getattr(alert, "is_short_orl", False))
         is_exc_eff = bool(is_exc or getattr(alert, "is_exc", False))
         if is_short and self.short_trades_today >= self.max_short_trades_per_day:
@@ -424,6 +436,9 @@ class PaperTrader:
         elif is_pm_wash:
             pos_sl_pct = min(max(1.3 * (atr_pct if atr_pct and atr_pct > 0 else 1.0), 0.85), 1.5)
             pos_tr_drop = 1.2
+        elif is_htf:
+            pos_sl_pct = float(getattr(alert, "htf_sl_pct", 2.5) or 2.5)
+            pos_tr_drop = float(getattr(alert, "htf_trail_drop_pct", 2.5) or 2.5)
         elif atr_pct and atr_pct > 0 and self.atr_sl_mult:
             pos_sl_pct = min(max(self.atr_sl_mult * atr_pct, self.atr_sl_min_pct), self.atr_sl_max_pct)
             pos_tr_drop = min(max(self.atr_trail_mult * atr_pct, self.atr_trail_min_pct), self.atr_trail_max_pct)
@@ -441,6 +456,9 @@ class PaperTrader:
             eff_slot_amount = min(self.slot_amount, rem_room / (pos_sl_pct / 100.0)) if pos_sl_pct > 0 else self.slot_amount
         if is_exc_eff:
             eff_slot_amount = eff_slot_amount * self.weak_breadth_exc_slot_mult
+        if is_htf and pos_sl_pct > 0:
+            htf_risk = float(getattr(alert, "htf_risk_inr", 1200.0) or 1200.0)
+            eff_slot_amount = min(eff_slot_amount, htf_risk / (pos_sl_pct / 100.0))
         eq_ceiling = (self.capital if self.compound_equity else self.base_capital) + recycled_bonus
         alloc_cap = min(
             self._entry_budget(alert, eff_slot_amount),
@@ -458,6 +476,9 @@ class PaperTrader:
         if is_short:
             self.short_trades_today += 1
             self.day_shorts[self.current_day] = self.short_trades_today
+        if is_htf:
+            self.htf_trades_today += 1
+            self.day_htf[self.current_day] = self.htf_trades_today
         self.traded_syms_today.add(symbol)
         self.day_traded_syms[self.current_day] = sorted(self.traded_syms_today)
         self.day_trades[self.current_day] = self.trades_today
@@ -483,6 +504,7 @@ class PaperTrader:
             is_short=is_short,
             trough_price=entry_price,
             is_exc=is_exc_eff,
+            is_htf=is_htf,
         )
         self.open_positions[symbol] = pos
         self._save_state()
@@ -622,7 +644,8 @@ class PaperTrader:
 
         # 1b. ATR-Normalized Stop-Loss (evaluated before daily cap)
         if pos_sl_pct and current_price <= entry_px * (1.0 - pos_sl_pct / 100.0):
-            self._exit_position(symbol, current_price, timestamp, f"{'WASH_SL' if getattr(pos, 'is_pm_wash', False) else ('GAP_SL' if pos.is_early_gap else 'ATR_SL')}(-{pos_sl_pct:.2f}%)")
+            _sl_lbl = "HTF_SL" if getattr(pos, "is_htf", False) else ("WASH_SL" if getattr(pos, "is_pm_wash", False) else ("GAP_SL" if pos.is_early_gap else "ATR_SL"))
+            self._exit_position(symbol, current_price, timestamp, f"{_sl_lbl}(-{pos_sl_pct:.2f}%)")
             return
 
         # 1c. Hard Daily Loss Cap (tick-level gross MTM + realized)
@@ -662,6 +685,16 @@ class PaperTrader:
             if peak_px >= entry_px * 1.025 and current_price <= peak_px * 0.988:
                 self._exit_position(symbol, current_price, timestamp, "WASH_TRAIL(-1.2%)")
                 return
+            return
+
+        if getattr(pos, "is_htf", False):
+            if is_bar_close:
+                pos.bars_held += 1
+            if peak_px >= entry_px * 1.050:
+                eff_ht = 2.0 if peak_px >= entry_px * 1.080 else pos_tr_drop
+                if current_price <= peak_px * (1.0 - eff_ht / 100.0):
+                    self._exit_position(symbol, current_price, timestamp, f"HTF_TRAIL(-{eff_ht:.1f}%)")
+                    return
             return
 
         if is_bar_close:

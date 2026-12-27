@@ -25,7 +25,7 @@ BASE_CAPITAL = 100000.0
 COMPOUND_EQUITY = False
 DEPLOYABLE_CAPITAL_PCT = 0.995
 EXTRA_SLIPPAGE_BPS = 10.0  # extra bps per side on top of base simulated_fees (~15 bps total)
-DAILY_LOSS_PCT = 2.0
+DAILY_LOSS_PCT = 3.5            # 3.5% dynamic daily loss halt (mode=ALL_HTF_3.5)
 UNTHROTTLED_SLOT = True
 RECYCLE_INTRADAY_PROFIT = False
 SLOT_AMOUNT = BASE_CAPITAL * DEPLOYABLE_CAPITAL_PCT
@@ -54,6 +54,30 @@ ENABLE_PM_WASH_REV = True
 WASH_START = dtime(13, 30)
 WASH_CUTOFF = dtime(14, 25)
 WASH_MIN_BREADTH_PCT = 0.15
+ENABLE_HTF_SLEEVE = True
+HTF_MAX_BREADTH_PCT = 0.40          # Activate [HTF] on red-tape breadth < 40%
+HTF_MAX_RANK = 3                    # Live Top-3 gainer at breakout bar (turn >= ₹3Cr)
+HTF_RANK_MIN_TURN_INR = 30000000.0  # ₹3Cr turnover floor for live HTF rank table
+HTF_MIN_IMPULSE_PCT = 5.0
+HTF_MIN_IMPULSE_TURN_INR = 50000000.0
+HTF_MIN_BRK_TURN_INR = 100000000.0
+HTF_MAX_PULLBACK_PCT = 3.0
+HTF_VWAP_TOL = 0.997
+HTF_MIN_BASE_BARS = 10
+HTF_MAX_BASE_BARS = 60
+HTF_CUTOFF = dtime(12, 0)
+HTF_MIN_DAY_GAIN_PCT = 5.0
+HTF_MAX_DAY_GAIN_PCT = 13.5
+HTF_RISK_INR = 2500.0               # Risk-sized cap (₹2,500 / 2.5% -> ₹99,500 slot)
+HTF_POST_SL_RISK_INR = 2500.0        # Post-SL HTF risk cap (mode=ALL_HTF_3.5)
+HTF_ENABLE_POST_BASE_NON_GREEN = True
+FULL_CONFIRMATION_SCALE = True      # P2: deploy full 1.0x slot on wide-bar confirmations (fixed 1L)  # Also unlock HTF when trades_today > 0 and net <= 0
+HTF_SL_PCT = 2.5
+HTF_TRAIL_ACTIVATE_PCT = 5.0
+HTF_TRAIL_DROP_PCT = 2.5
+HTF_PROG_TRAIL_ACTIVATE_PCT = 8.0
+HTF_PROG_TRAIL_DROP_PCT = 2.0
+HTF_MAX_TRADES_PER_DAY = 1
 ENABLE_SHORT_ORL = False
 SHORT_ORL_START = dtime(9, 45)
 SHORT_ORL_CUTOFF = dtime(13, 30)
@@ -101,7 +125,7 @@ MIN_SCORE = 165.0
 
 # ATR14 Stops, Breakeven Lock, Progressive Trail & 5m HTF Filter
 STOP_LOSS_PCT = 1.5
-BREAKEVEN_ACTIVATE_PCT = 1.5
+BREAKEVEN_ACTIVATE_PCT = 0.0  # BE OFF (paired with <=₹50Cr cap: +₹10,166 / -42% DD plateau)
 TRAIL_ACTIVATE_PCT = 4.0
 TRAIL_DROP_PCT = 2.0
 PROGRESSIVE_TRAIL_ACTIVATE_PCT = 6.0
@@ -130,6 +154,8 @@ ENABLE_BREADTH_SECTOR_SIZING = False
 ENABLE_EXHAUSTION_FILTER = True
 MAX_PRIOR_DAY_OC_PCT = 4.0
 MAX_PRIOR_2SESS_CC_PCT = 6.0
+MAX_MOM_TURNOVER_CR = 50.0          # Cap TOP/VOL cumulative turnover (INR Cr) through confirm bar
+ENFORCE_MOM_TURNOVER_CAP = True     # True = enforce <= MAX_MOM_TURNOVER_CR (₹50Cr cap + BE OFF plateau)
 BREADTH_SLOPE15_HALF_THRESHOLD = -0.02
 BREADTH_SECTOR_SLOT_MULT = 0.5
 DECAY_ROI_2_BARS = 0
@@ -244,6 +270,9 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
     top_gainer_tracker = {}
     top_sig_ts_by_sym_ts = {}
     leaderboard_snaps = defaultdict(list)
+    htf_tracker = {}
+    htf_sig_ts_by_sym_ts = {}
+    htf_lb_snaps = defaultdict(list)
     top_loser_tracker = {}
     top_l_sig_ts_by_sym_ts = {}
     loser_snaps = defaultdict(list)
@@ -352,6 +381,8 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     raw_stair_by_ts[ts].append(_st_cand)
             if cum_turn >= 10000000.0 and dg_lb > 0:
                 leaderboard_snaps[ts].append((dg_lb, sym))
+            if cum_turn >= HTF_RANK_MIN_TURN_INR and dg_lb > 0:
+                htf_lb_snaps[ts].append((dg_lb, sym))
             elif cum_turn >= 10000000.0 and dg_lb < 0:
                 loser_snaps[ts].append((dg_lb, sym))
             vwap = (cum_pv / cum_vol) if cum_vol > 0 else close_p
@@ -636,10 +667,62 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                         )
                         if current_strategy:
                             synthetic_top.confirmation_scale = breakout_scale(ts, close_p, atr_pct, nxt_bar)
+                        synthetic_top.confirm_turnover_inr = cum_turn + nxt_px * int(nxt_bar.get("volume", 0) or 0)
                         atr_by_sym_ts[(sym, e_ts)] = atr_pct
                         top_sig_ts_by_sym_ts[(sym, e_ts)] = ts
                         alerts_by_minute[e_ts].append((sc_t, synthetic_top))
                         all_day_alerts.append((sc_t, synthetic_top))
+
+            if ENABLE_HTF_SLEEVE:
+                hs_h = htf_tracker.setdefault((sym, target_date), {"imp_min": None, "imp_hi": 0.0, "dead": False})
+                if not hs_h["dead"]:
+                    cur_min_h = t_obj.hour * 60 + t_obj.minute
+                    if hs_h["imp_min"] is None:
+                        if t_obj <= HTF_CUTOFF and dg_lb >= HTF_MIN_IMPULSE_PCT and cum_turn >= HTF_MIN_IMPULSE_TURN_INR:
+                            hs_h["imp_min"] = cur_min_h
+                            hs_h["imp_hi"] = running_high
+                    else:
+                        el_h = cur_min_h - hs_h["imp_min"]
+                        if t_obj > HTF_CUTOFF or el_h >= HTF_MAX_BASE_BARS:
+                            hs_h["dead"] = True
+                        elif close_p < vwap * HTF_VWAP_TOL or (hs_h["imp_hi"] > 0 and (hs_h["imp_hi"] - low_p) / hs_h["imp_hi"] * 100.0 > HTF_MAX_PULLBACK_PCT):
+                            hs_h["dead"] = True
+                        elif el_h >= HTF_MIN_BASE_BARS and close_p > hs_h["imp_hi"] and close_p > open_p:
+                            hs_h["dead"] = True
+                            if (
+                                HTF_MIN_DAY_GAIN_PCT <= dg_lb <= HTF_MAX_DAY_GAIN_PCT
+                                and cum_turn >= HTF_MIN_BRK_TURN_INR
+                                and close_p <= MAX_ENTRY_PRICE
+                                and bar_idx + 1 < len(session_bars)
+                            ):
+                                nxt_bar = session_bars[bar_idx + 1]
+                                nxt_px = float(nxt_bar["close"])
+                                nxt_vol = int(nxt_bar.get("volume", 0) or 0)
+                                if nxt_vol > 0 and close_p <= nxt_px <= MAX_ENTRY_PRICE:
+                                    e_ts = str(nxt_bar.get("timestamp", ts))
+                                    synthetic_htf = SpikeAlert(
+                                        symbol=sym,
+                                        timestamp=e_ts,
+                                        current_price=nxt_px,
+                                        price_change_pct=((nxt_px - prev_close) / prev_close) * 100.0,
+                                        current_volume=nxt_vol,
+                                        avg_volume=avg_vol,
+                                        rvol=rvol,
+                                        buy_ratio=1.0,
+                                        direction="HIGH TIGHT FLAG",
+                                        is_range_breakout=True,
+                                    )
+                                    synthetic_htf.is_htf = True
+                                    synthetic_htf.htf_risk_inr = HTF_RISK_INR
+                                    synthetic_htf.htf_sl_pct = HTF_SL_PCT
+                                    synthetic_htf.htf_trail_drop_pct = HTF_TRAIL_DROP_PCT
+                                    synthetic_htf.confirm_turnover_inr = cum_turn + nxt_px * nxt_vol
+                                    atr_by_sym_ts_dir[(sym, e_ts, "HIGH TIGHT FLAG")] = -(300.0 + HTF_SL_PCT)
+                                    htf_sig_ts_by_sym_ts[(sym, e_ts)] = ts
+                                    alerts_by_minute[e_ts].append((dg_lb * 10.0, synthetic_htf))
+                                    all_day_alerts.append((dg_lb * 10.0, synthetic_htf))
+                        elif el_h < HTF_MIN_BASE_BARS and high_p > hs_h["imp_hi"]:
+                            hs_h["imp_hi"] = high_p
 
             if triggered or not (ENTRY_START <= t_obj < ENTRY_CUTOFF) or len(close_hist) < TREND_WINDOW + 1:
                 continue
@@ -682,6 +765,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 entry_ts = ts
                 entry_px = close_p
                 entry_vol = vol
+                confirm_turn_inr = cum_turn
                 if CONFIRM_1BAR:
                     if bar_idx + 1 >= len(session_bars):
                         continue
@@ -692,6 +776,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     entry_ts = str(nxt_bar.get("timestamp", ts))
                     entry_px = nxt_px
                     entry_vol = int(nxt_bar.get("volume", vol))
+                    confirm_turn_inr = cum_turn + nxt_px * int(nxt_bar.get("volume", 0) or 0)
 
                 synthetic = SpikeAlert(
                     symbol=sym,
@@ -707,6 +792,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 )
                 if current_strategy and CONFIRM_1BAR:
                     synthetic.confirmation_scale = breakout_scale(ts, close_p, atr_pct, nxt_bar)
+                synthetic.confirm_turnover_inr = confirm_turn_inr
                 atr_by_sym_ts[(sym, entry_ts)] = atr_pct
                 alerts_by_minute[entry_ts].append((score, synthetic))
                 all_day_alerts.append((score, synthetic))
@@ -762,11 +848,12 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
         post_bars = [b for b in s_bars if str(b.get("timestamp", "")) > entry_ts]
         eod_px = float(s_bars[-1]["close"]) if s_bars else buy_px
         eod_ts = str(s_bars[-1].get("timestamp", entry_ts)) if s_bars else entry_ts
-        is_short = (atr_pct <= -200.0)
+        is_htf = (-400.0 < atr_pct <= -300.0)
+        is_short = (-300.0 < atr_pct <= -200.0)
         is_wash = (-200.0 < atr_pct <= -100.0)
         is_gap = (-100.0 < atr_pct < 0)
-        sl_pct = (abs(atr_pct) - 200.0) if is_short else ((abs(atr_pct) - 100.0) if is_wash else (abs(atr_pct) if is_gap else (min(max(ATR_SL_MULT * atr_pct, ATR_SL_MIN_PCT), ATR_SL_MAX_PCT) if ATR_SL_MULT else STOP_LOSS_PCT)))
-        tr_drop = 1.0 if is_short else (1.2 if is_wash else (0.65 if is_gap else (min(max(ATR_TRAIL_MULT * atr_pct, ATR_TRAIL_MIN_PCT), ATR_TRAIL_MAX_PCT) if ATR_TRAIL_MULT else TRAIL_DROP_PCT)))
+        sl_pct = (abs(atr_pct) - 300.0) if is_htf else ((abs(atr_pct) - 200.0) if is_short else ((abs(atr_pct) - 100.0) if is_wash else (abs(atr_pct) if is_gap else (min(max(ATR_SL_MULT * atr_pct, ATR_SL_MIN_PCT), ATR_SL_MAX_PCT) if ATR_SL_MULT else STOP_LOSS_PCT))))
+        tr_drop = HTF_TRAIL_DROP_PCT if is_htf else (1.0 if is_short else (1.2 if is_wash else (0.65 if is_gap else (min(max(ATR_TRAIL_MULT * atr_pct, ATR_TRAIL_MIN_PCT), ATR_TRAIL_MAX_PCT) if ATR_TRAIL_MULT else TRAIL_DROP_PCT))))
         peak_px = buy_px
         exit_px = eod_px
         exit_ts = eod_ts
@@ -801,7 +888,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             prev_pk = peak_px
             # The first post-entry bar starts at the fill boundary in this
             # close-entry model. Its own high cannot activate a stop on its low.
-            if not is_gap and not is_wash:
+            if not is_gap and not is_wash and not is_htf:
                 floor = stalled_breakout_floor(buy_px, prev_pk, b_idx - 1)
                 if floor and lo <= floor:
                     exit_px = min(float(b["open"]), floor)
@@ -820,7 +907,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             if sl_pct and lo <= buy_px * (1.0 - sl_pct / 100.0):
                 exit_px = buy_px * (1.0 - sl_pct / 100.0)
                 exit_ts = b_ts
-                reason = f"{'WASH_SL' if is_wash else ('GAP_SL' if is_gap else 'ATR_SL')}(-{sl_pct:.2f}%)"
+                reason = f"{'HTF_SL' if is_htf else ('WASH_SL' if is_wash else ('GAP_SL' if is_gap else 'ATR_SL'))}(-{sl_pct:.2f}%)"
                 break
             rem_loss_budget = day_loss_cap + realized_pnl_today
             if rem_loss_budget > 0 and (buy_px - lo) * qty_shares >= rem_loss_budget:
@@ -847,6 +934,12 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     exit_px = buy_px * 1.050; exit_ts = b_ts; reason = "WASH_TP(+5.0%)"; break
                 if peak_px >= buy_px * 1.025 and lo <= peak_px * 0.988:
                     exit_px = peak_px * 0.988; exit_ts = b_ts; reason = "WASH_TRAIL(-1.2%)"; break
+                continue
+            if is_htf:
+                if peak_px >= buy_px * (1.0 + HTF_TRAIL_ACTIVATE_PCT / 100.0):
+                    eff_ht = HTF_PROG_TRAIL_DROP_PCT if peak_px >= buy_px * (1.0 + HTF_PROG_TRAIL_ACTIVATE_PCT / 100.0) else HTF_TRAIL_DROP_PCT
+                    if lo <= peak_px * (1.0 - eff_ht / 100.0):
+                        exit_px = peak_px * (1.0 - eff_ht / 100.0); exit_ts = b_ts; reason = f"HTF_TRAIL(-{eff_ht:.1f}%)"; break
                 continue
             if TIER1_BE_ACTIVATE_PCT and peak_px >= buy_px * (1.0 + TIER1_BE_ACTIVATE_PCT / 100.0) and lo <= buy_px * (1.0 + TIER1_BE_LOCK_PCT / 100.0):
                 exit_px = buy_px * (1.0 + TIER1_BE_LOCK_PCT / 100.0)
@@ -907,6 +1000,11 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 # Symbols arrive in batches, so dictionary insertion order is not time order.
                 first_top[name] = min(first_top.get(name, l_ts), l_ts)
 
+    htf_rank_at_ts = {}
+    for l_ts, l_items in htf_lb_snaps.items():
+        l_items.sort(key=lambda x: x[0], reverse=True)
+        htf_rank_at_ts[l_ts] = {s_nm: r_i for r_i, (_, s_nm) in enumerate(l_items, 1)}
+
     loser_rank_at_ts = {}
     for l_ts, l_items in loser_snaps.items():
         l_items.sort(key=lambda x: x[0])
@@ -941,6 +1039,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
 
     sl_count = 0
     short_count = 0
+    htf_count = 0
     for ts in sorted(alerts_by_minute.keys()):
         while _g_ptr < len(_sorted_g_ts) and _sorted_g_ts[_g_ptr] <= ts:
             _latest_gain_map.update(gain_by_ts[_sorted_g_ts[_g_ptr]])
@@ -954,7 +1053,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
 
         batch = sorted(
             alerts_by_minute[ts],
-            key=lambda x: (3 if x[1].direction == "STAIRCASE RS BREAKOUT" else (2 if x[1].direction in ("TOP LOSER SHORT", "VREV THRUST LONG") else (1 if x[1].direction == "TOP GAINER SURGE" else 0)), -x[0]),
+            key=lambda x: (4 if x[1].direction == "HIGH TIGHT FLAG" else (3 if x[1].direction == "STAIRCASE RS BREAKOUT" else (2 if x[1].direction in ("TOP LOSER SHORT", "VREV THRUST LONG") else (1 if x[1].direction == "TOP GAINER SURGE" else 0))), -x[0]),
         )
         if verbose:
             print(f"\n[>>> {ts} | {len(batch)} Surge(s) Sorted by Score <<<]")
@@ -973,7 +1072,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
             if not a.confirmation_scale:
                 continue
             is_exc_trade = False
-            tag = "[GAP]" if a.direction == "OPENING GAP SURGE" else ("[WASH]" if a.direction == "PM WASHOUT RECLAIM" else ("[SHORT]" if a.direction == "ORL BREAKDOWN SHORT" else ("[TOP]" if a.direction == "TOP GAINER SURGE" else ("[TOP_L]" if a.direction == "TOP LOSER SHORT" else ("[VREV]" if a.direction == "VREV THRUST LONG" else ("[STAIR]" if a.direction == "STAIRCASE RS BREAKOUT" else "[VOL]"))))))
+            tag = "[GAP]" if a.direction == "OPENING GAP SURGE" else ("[WASH]" if a.direction == "PM WASHOUT RECLAIM" else ("[HTF]" if a.direction == "HIGH TIGHT FLAG" else ("[SHORT]" if a.direction == "ORL BREAKDOWN SHORT" else ("[TOP]" if a.direction == "TOP GAINER SURGE" else ("[TOP_L]" if a.direction == "TOP LOSER SHORT" else ("[VREV]" if a.direction == "VREV THRUST LONG" else ("[STAIR]" if a.direction == "STAIRCASE RS BREAKOUT" else "[VOL]")))))))
             action = ""
             req_brd = EARLY_MIN_MARKET_BREADTH_PCT if ((parse_bar_time(ts) or dtime(10, 0)) <= dtime(9, 21)) else MIN_MARKET_BREADTH_PCT
             cat_hit_cur = cat_engine.get_catalyst(a.symbol, ts) if (ENABLE_P8_CATALYST and cat_engine is not None) else None
@@ -1034,7 +1133,15 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 action = f"  --> [SKIPPED: [VREV] Breadth thrust below +{VREV_MIN_BREADTH_THRUST_PCT:.0%} from <{VREV_MAX_MIN_BREADTH_PCT:.0%} low]"
             elif a.direction == "STAIRCASE RS BREAKOUT" and breadth_tot[ts] > 0 and b_ratio_cur < STAIR_MIN_BREADTH_PCT:
                 action = f"  --> [SKIPPED: [STAIR] Breadth {b_ratio_cur:.1%} < {STAIR_MIN_BREADTH_PCT:.0%}]"
-            elif a.direction not in ("PM WASHOUT RECLAIM", "ORL BREAKDOWN SHORT", "TOP GAINER SURGE", "TOP LOSER SHORT", "VREV THRUST LONG", "STAIRCASE RS BREAKOUT") and req_brd > 0 and breadth_tot[ts] > 0 and (breadth_grn[ts] / breadth_tot[ts]) < req_brd and not cat_hit_cur and not (a.direction == "GRADUAL CLIMBER" and ((b_ratio_cur >= VOL_TOP5_BYPASS_MIN_BREADTH and rank_at_ts.get(ts, {}).get(a.symbol, 999) <= TOP_GAINER_MAX_RANK) or cushioned_weak_brd)):
+            elif a.direction == "HIGH TIGHT FLAG" and htf_count >= HTF_MAX_TRADES_PER_DAY:
+                action = f"  --> [SKIPPED: Max {HTF_MAX_TRADES_PER_DAY} [HTF] trade/day reached]"
+            elif a.direction == "HIGH TIGHT FLAG" and realized_net_today > 0.0:
+                action = "  --> [SKIPPED: [HTF] No-giveback guard (day already green)]"
+            elif a.direction == "HIGH TIGHT FLAG" and not ((b_tot_cur > 0 and b_ratio_cur < HTF_MAX_BREADTH_PCT) or (HTF_ENABLE_POST_BASE_NON_GREEN and len(bought_trades) > 0 and realized_net_today <= 0.0)):
+                action = f"  --> [SKIPPED: [HTF] Breadth {b_ratio_cur:.1%} >= {HTF_MAX_BREADTH_PCT:.0%} (no prior non-green trade)]"
+            elif a.direction == "HIGH TIGHT FLAG" and htf_rank_at_ts.get(htf_sig_ts_by_sym_ts.get((a.symbol, ts), ts), {}).get(a.symbol, 999) > HTF_MAX_RANK:
+                action = f"  --> [SKIPPED: [HTF] Outside Top {HTF_MAX_RANK} NSE Gainers]"
+            elif a.direction not in ("PM WASHOUT RECLAIM", "HIGH TIGHT FLAG", "ORL BREAKDOWN SHORT", "TOP GAINER SURGE", "TOP LOSER SHORT", "VREV THRUST LONG", "STAIRCASE RS BREAKOUT") and req_brd > 0 and breadth_tot[ts] > 0 and (breadth_grn[ts] / breadth_tot[ts]) < req_brd and not cat_hit_cur and not (a.direction == "GRADUAL CLIMBER" and ((b_ratio_cur >= VOL_TOP5_BYPASS_MIN_BREADTH and rank_at_ts.get(ts, {}).get(a.symbol, 999) <= TOP_GAINER_MAX_RANK) or cushioned_weak_brd)):
                 action = f"  --> [SKIPPED: Market Breadth {breadth_grn[ts] / breadth_tot[ts]:.1%} < {req_brd:.0%}]"
             elif recovery and not recovery_allows_entry(sl_count, b_ratio_cur if b_tot_cur else None):
                 recovery_skips += 1
@@ -1063,15 +1170,18 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 if a.direction == "TOP LOSER SHORT":
                     top_loser_tracker[(a.symbol, target_date)] = True
                 atr_val = atr_by_sym_ts_dir.get((a.symbol, ts, a.direction), atr_by_sym_ts.get((a.symbol, ts), 1.0))
-                sl_est = (abs(atr_val) - 200.0) if atr_val <= -200.0 else ((abs(atr_val) - 100.0) if atr_val <= -100.0 else (abs(atr_val) if atr_val < 0 else min(max(ATR_SL_MULT * atr_val, ATR_SL_MIN_PCT), ATR_SL_MAX_PCT)))
+                sl_est = (abs(atr_val) - 300.0) if atr_val <= -300.0 else ((abs(atr_val) - 200.0) if atr_val <= -200.0 else ((abs(atr_val) - 100.0) if atr_val <= -100.0 else (abs(atr_val) if atr_val < 0 else min(max(ATR_SL_MULT * atr_val, ATR_SL_MIN_PCT), ATR_SL_MAX_PCT))))
                 base_slot = slot_cap * (WEAK_BREADTH_EXC_SLOT_MULT if is_exc_trade else 1.0)
                 if UNTHROTTLED_SLOT and realized_pnl_today >= 0.0:
                     eff_slot = base_slot + (realized_pnl_today if RECYCLE_INTRADAY_PROFIT else 0.0)
                 else:
                     rem_room = max((day_loss_cap + realized_pnl_today) - (active_eq * 0.0006), 0.0)
                     eff_slot = min(base_slot, rem_room / (sl_est / 100.0)) if sl_est > 0 else base_slot
+                if a.direction == "HIGH TIGHT FLAG" and sl_est > 0:
+                    _htf_r = HTF_POST_SL_RISK_INR if sl_count > 0 else HTF_RISK_INR
+                    eff_slot = min(eff_slot, _htf_r / (sl_est / 100.0))
                 if current_strategy:
-                    eff_slot *= a.confirmation_scale
+                    eff_slot *= (1.0 if (FULL_CONFIRMATION_SCALE and a.confirmation_scale > 0) else a.confirmation_scale)
                     if replay is None:
                         eff_slot = first_top_budget(eff_slot, a.direction, len(bought_trades))
                 a3_capped = False
@@ -1100,6 +1210,15 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                         if verbose:
                             print(f"  #{rank_idx:<2} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f}  --> [SKIPPED: {_exh_info[2]}]")
                         continue
+                if a.direction in ("TOP GAINER SURGE", "GRADUAL CLIMBER") and MAX_MOM_TURNOVER_CR > 0:
+                    _turn_cr = getattr(a, "confirm_turnover_inr", 0.0) / 1e7
+                    if _turn_cr > MAX_MOM_TURNOVER_CR:
+                        if ENFORCE_MOM_TURNOVER_CAP:
+                            if verbose:
+                                print(f"  #{rank_idx:<2} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f}  --> [TURN-SKIP: ₹{_turn_cr:.1f}Cr > ₹{MAX_MOM_TURNOVER_CR:.0f}Cr]")
+                            continue
+                        if verbose:
+                            print(f"  #{rank_idx:<2} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f}  --> [TURN-SHADOW: ₹{_turn_cr:.1f}Cr > ₹{MAX_MOM_TURNOVER_CR:.0f}Cr]")
                 buy_ts, buy_price = ts, a.current_price
                 if replay is not None:
                     trade = replay.simulate(a, ts, eff_slot, atr_val, day_loss_cap + realized_pnl_today,
@@ -1124,6 +1243,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     if is_exc_trade or (giveback_guard_inr > 0 and prev_net_today >= giveback_guard_inr):
                         halted_today = True
                 if a.direction in ("ORL BREAKDOWN SHORT", "TOP LOSER SHORT"): short_count += 1
+                if a.direction == "HIGH TIGHT FLAG": htf_count += 1
                 bought_syms.add(a.symbol)
                 active_exit_ts = exit_ts
                 bought_trades.append({
@@ -1159,7 +1279,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
         print("=" * 104)
         for idx, (score, a) in enumerate(all_day_alerts[:20], 1):
             t_only = a.timestamp.split(" ")[1]
-            tag = "[GAP]" if a.direction == "OPENING GAP SURGE" else ("[WASH]" if a.direction == "PM WASHOUT RECLAIM" else ("[SHORT]" if a.direction == "ORL BREAKDOWN SHORT" else ("[TOP]" if a.direction == "TOP GAINER SURGE" else ("[TOP_L]" if a.direction == "TOP LOSER SHORT" else ("[VREV]" if a.direction == "VREV THRUST LONG" else ("[STAIR]" if a.direction == "STAIRCASE RS BREAKOUT" else "[VOL]"))))))
+            tag = "[GAP]" if a.direction == "OPENING GAP SURGE" else ("[WASH]" if a.direction == "PM WASHOUT RECLAIM" else ("[HTF]" if a.direction == "HIGH TIGHT FLAG" else ("[SHORT]" if a.direction == "ORL BREAKDOWN SHORT" else ("[TOP]" if a.direction == "TOP GAINER SURGE" else ("[TOP_L]" if a.direction == "TOP LOSER SHORT" else ("[VREV]" if a.direction == "VREV THRUST LONG" else ("[STAIR]" if a.direction == "STAIRCASE RS BREAKOUT" else "[VOL]")))))))
             skip_note = "" if a.current_price <= slot_cap else f" [> ₹{slot_cap:,.0f} slot]"
             print(
                 f"#{idx:<3} {t_only:<9} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f} "

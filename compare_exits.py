@@ -20,7 +20,8 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
     """Apply prior peaks only. A stop takes precedence over an intrabar target."""
     gap = -100 < atr < 0
     wash = -200 < atr <= -100
-    stop_pct = abs(atr) if gap else abs(atr) - 100 if wash else min(max(1.2 * atr, .75), 1.5)
+    htf = -400 < atr <= -300
+    stop_pct = abs(atr) if gap else abs(atr) - 100 if wash else abs(atr) - 300 if htf else min(max(1.2 * atr, .75), 1.5)
     trail = min(max(1.2 * atr, 1.5), 2.0)
     peak = entry
     for i in range(start, 375):
@@ -48,13 +49,18 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
                 stops.append((entry * 1.007, "wash_decay"))
             if gain >= 2.5:
                 stops.append((peak * .988, "wash_trail"))
+        elif htf:
+            target = float("inf")
+            if gain >= ranked.HTF_TRAIL_ACTIVATE_PCT:
+                eff_ht = ranked.HTF_PROG_TRAIL_DROP_PCT if gain >= ranked.HTF_PROG_TRAIL_ACTIVATE_PCT else ranked.HTF_TRAIL_DROP_PCT
+                stops.append((peak * (1 - eff_ht / 100), "htf_trail"))
         else:
             if rule in ("retention", "recovery", "profit"):
                 threshold = STALL_PEAK_FRACTION if rule == "profit" else .01
                 floor = stalled_breakout_floor(entry, peak, held, peak_fraction=threshold)
                 if floor:
                     stops.append((floor, "STALL_60M"))
-            if gain >= 1.5:
+            if ranked.BREAKEVEN_ACTIVATE_PCT and gain >= ranked.BREAKEVEN_ACTIVATE_PCT:
                 stops.append((entry * 1.0035, "BE"))
             if held >= 60 and gain >= 2:
                 lock = max(1.2, .75 * gain if gain >= 2.5 else 0)
@@ -83,7 +89,7 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
         else:
             peak = max(peak, high)
             continue
-        if not low <= price <= high or high == low or not bar["volume"]:
+        if not low <= price <= high or (high == low and not (htf and why == "EOD")) or not bar["volume"]:
             return None
         return i, price * (1 - slip), peak, why
     return None
@@ -103,6 +109,8 @@ class Replay:
             return None
         bar = bars[start]
         if not 0 < bar["open"] <= ranked.MAX_ENTRY_PRICE:
+            return None
+        if alert.direction == "HIGH TIGHT FLAG" and (not bar["volume"] or bar["low"] == bar["high"]):
             return None
         entry = bar["open"] * (1 + self.slip)
         if self.rule in ("half_first_top", "rising", "confirmed", "retention", "recovery", "profit"):

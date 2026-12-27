@@ -300,7 +300,7 @@ def preload_intraday_history(
     master_is_stale = (len(diffs) >= 3 and (med_diff > 0.006 or large_mismatch > 0.15))
     if master_is_stale:
         print(
-            f"[!] HDFC Security Master close_price is STALE (median diff {med_diff:.2%}, "
+            f"[*] HDFC Security Master close_price stale (median diff {med_diff:.2%}, "
             f"{large_mismatch:.0%} stocks >1.5% off yesterday's 15:15+ close) — using NSE 15:00-15:30 VWAP fallback."
         )
 

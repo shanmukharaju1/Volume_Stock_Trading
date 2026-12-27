@@ -34,7 +34,7 @@ MAX_SLOTS = 1  # Hold at most 1 stock at a time
 BASE_CAPITAL = 100000.0
 COMPOUND_EQUITY = False
 DEPLOYABLE_CAPITAL_PCT = 0.995  # 99.5% slot sizing (C1_maxTrd4)
-DAILY_LOSS_PCT = 2.0            # 2.0% dynamic daily loss halt
+DAILY_LOSS_PCT = 3.5            # 3.5% dynamic daily loss halt (mode=ALL_HTF_3.5)
 UNTHROTTLED_SLOT = True         # Deploy full slot on Trade #1 regardless of ATR stop width
 RECYCLE_INTRADAY_PROFIT = False  # Add realized intraday profit to subsequent same-day slots
 SLOT_AMOUNT = BASE_CAPITAL * DEPLOYABLE_CAPITAL_PCT
@@ -59,6 +59,30 @@ ENABLE_PM_WASH_REV = True
 WASH_START = dtime(13, 30)
 WASH_CUTOFF = dtime(14, 25)
 WASH_MIN_BREADTH_PCT = 0.15
+ENABLE_HTF_SLEEVE = True
+HTF_MAX_BREADTH_PCT = 0.40          # Activate [HTF] on red-tape breadth < 40%
+HTF_MAX_RANK = 3                    # Live Top-3 gainer at breakout bar (turn >= ₹3Cr)
+HTF_RANK_MIN_TURN_INR = 30000000.0  # ₹3Cr turnover floor for live HTF rank table
+HTF_MIN_IMPULSE_PCT = 5.0
+HTF_MIN_IMPULSE_TURN_INR = 50000000.0
+HTF_MIN_BRK_TURN_INR = 100000000.0
+HTF_MAX_PULLBACK_PCT = 3.0
+HTF_VWAP_TOL = 0.997
+HTF_MIN_BASE_BARS = 10
+HTF_MAX_BASE_BARS = 60
+HTF_CUTOFF = dtime(12, 0)
+HTF_MIN_DAY_GAIN_PCT = 5.0
+HTF_MAX_DAY_GAIN_PCT = 13.5
+HTF_RISK_INR = 2500.0               # Risk-sized cap (₹2,500 / 2.5% -> ₹99,500 slot)
+HTF_POST_SL_RISK_INR = 2500.0        # Post-SL HTF risk cap (mode=ALL_HTF_3.5)
+HTF_ENABLE_POST_BASE_NON_GREEN = True
+FULL_CONFIRMATION_SCALE = True      # P2: deploy full 1.0x slot on wide-bar confirmations (fixed 1L)  # Also unlock HTF when trades_today > 0 and net <= 0
+HTF_SL_PCT = 2.5
+HTF_TRAIL_ACTIVATE_PCT = 5.0
+HTF_TRAIL_DROP_PCT = 2.5
+HTF_PROG_TRAIL_ACTIVATE_PCT = 8.0
+HTF_PROG_TRAIL_DROP_PCT = 2.0
+HTF_MAX_TRADES_PER_DAY = 1
 ENABLE_SHORT_ORL = False
 SHORT_ORL_START = dtime(9, 45)
 SHORT_ORL_CUTOFF = dtime(13, 30)
@@ -106,7 +130,7 @@ MAX_VWAP_EXT_PCT = 99.0
 MAX_ENTRY_PRICE = 15000.0
 MIN_SCORE = 165.0
 STOP_LOSS_PCT = 1.5
-BREAKEVEN_ACTIVATE_PCT = 1.5
+BREAKEVEN_ACTIVATE_PCT = 0.0  # BE OFF (paired with <=₹50Cr cap: +₹10,166 / -42% DD plateau)
 TRAIL_ACTIVATE_PCT = 4.0
 TRAIL_DROP_PCT = 2.0
 PROGRESSIVE_TRAIL_ACTIVATE_PCT = 6.0
@@ -125,7 +149,7 @@ DECAY_ROI_1_BARS = 60
 DECAY_ROI_1_PEAK_PCT = 2.0
 DECAY_ROI_1_LOCK_PCT = 1.2
 DECAY_ROI_1_PEAK_FRAC = 0.75    # Peak-scaled 60m lock: max(1.2%, 55% of peak gain) when peak >= +2.5%
-VOL_TOP5_BYPASS_MIN_BREADTH = 0.25  # Allow Top-5 NSE Gainer [VOL] breakouts when breadth >= 25%
+VOL_TOP5_BYPASS_MIN_BREADTH = 0.25  # Allow Top-3 (TOP_GAINER_MAX_RANK) NSE Gainer [VOL] breakouts when breadth >= 25%
 ENABLE_P8_CATALYST = True
 ENABLE_STAIR_SLEEVE = False
 from exhaustion_filter import build_prior_exhaustion_map
@@ -133,8 +157,11 @@ ENABLE_BREADTH_SECTOR_SIZING = False
 ENABLE_EXHAUSTION_FILTER = True
 MAX_PRIOR_DAY_OC_PCT = 4.0
 MAX_PRIOR_2SESS_CC_PCT = 6.0
+MAX_MOM_TURNOVER_CR = 50.0          # Cap TOP/VOL cumulative turnover (INR Cr) through confirm bar
+ENFORCE_MOM_TURNOVER_CAP = True     # True = enforce <= MAX_MOM_TURNOVER_CR (₹50Cr cap + BE OFF plateau)
 exhaustion_map: dict = {}
 _exh_logged: set = set()
+_turn_shadow_logged: set = set()
 BREADTH_SLOPE15_HALF_THRESHOLD = -0.02
 BREADTH_SECTOR_SLOT_MULT = 0.5
 DECAY_ROI_2_BARS = 0
@@ -273,15 +300,17 @@ def make_tracker(paper_type=PaperTrader, **journal):
 
 class SessionTrader(PaperTrader):
     def _entry_budget(self, alert, slot):
-        budget = first_top_budget(slot, alert.direction, self.trades_today) * alert.confirmation_scale
+        budget = first_top_budget(slot, alert.direction, self.trades_today) * (1.0 if (FULL_CONFIRMATION_SCALE and alert.confirmation_scale > 0) else alert.confirmation_scale)
         if getattr(alert, "breadth_sector_half", False):
             budget = min(budget, self.slot_amount * BREADTH_SECTOR_SLOT_MULT)
         return budget
 
     def evaluate_entry(self, alert, fill_price=None, fill_time=None, is_exc=False):
+        if FULL_CONFIRMATION_SCALE and getattr(alert, 'confirmation_scale', 0.0) > 0:
+            alert.confirmation_scale = 1.0
         if (getattr(alert, "is_short_orl", False) or getattr(alert, "is_top_loser", False)
                 or alert.direction not in {"OPENING GAP SURGE", "GRADUAL CLIMBER",
-                                            "TOP GAINER SURGE", "PM WASHOUT RECLAIM"}):
+                                            "TOP GAINER SURGE", "PM WASHOUT RECLAIM", "HIGH TIGHT FLAG"}):
             return None
         if not fill_price or not (0 < fill_price <= MAX_ENTRY_PRICE):
             return None
@@ -294,7 +323,7 @@ class SessionTrader(PaperTrader):
                 return None
         result = super().evaluate_entry(alert, fill_price, fill_time, is_exc)
         if result:
-            size_note = " | half-size first TOP" if self.trades_today == 1 and alert.direction == "TOP GAINER SURGE" else ""
+            size_note = " | full-size first TOP" if self.trades_today == 1 and alert.direction == "TOP GAINER SURGE" else ""
             if alert.confirmation_scale < 1:
                 size_note += " | wide confirmation, budget halved"
             if getattr(alert, "breadth_sector_half", False):
@@ -308,7 +337,7 @@ class SessionTrader(PaperTrader):
             return
         prior_peak = pos.highest_price
         super().update_price(symbol, current_price, timestamp, is_bar_close)
-        if symbol not in self.open_positions or pos.is_short or pos.is_early_gap or pos.is_pm_wash:
+        if symbol not in self.open_positions or pos.is_short or pos.is_early_gap or pos.is_pm_wash or getattr(pos, "is_htf", False):
             return
         # Persist the first qualifying tick even if a restart precedes the bar close.
         if (prior_peak < pos.entry_price * (1 + STALL_PEAK_FRACTION) <= pos.highest_price
@@ -394,6 +423,8 @@ def make_trader(directory):
 TOKEN_MAP_FILE = BASE_DIR / "token_map.json"
 WS_BASE = "wss://developer.hdfcsec.com/wsapi/v1/session"
 
+WS_CONNECT_START = dtime(9, 6)
+WS_ZOMBIE_SILENCE_SEC = 30.0
 PREOPEN_START = dtime(9, 8)
 MARKET_OPEN = dtime(9, 15)
 OPEN_MINUTE_END = dtime(9, 16)
@@ -406,6 +437,7 @@ LATE_WINDOWS = {
     "TOP GAINER SURGE": 6,
     "GRADUAL CLIMBER": TREND_WINDOW + 1,
     "PM WASHOUT RECLAIM": 15,
+    "HIGH TIGHT FLAG": HTF_MIN_BASE_BARS + 1,
 }
 
 
@@ -603,6 +635,8 @@ async def stream_and_track():
     htf5_state: dict = {}
     pending_confirmations: dict = {}
     wash_live_state: dict = {}
+    htf_live_state: dict = {}
+    htf_lb_snaps: dict = {}
     short_orl_fired: set = set()
     top_gainer_fired: set = set()
     top_loser_fired: set = set()
@@ -633,6 +667,7 @@ async def stream_and_track():
         print("[!] No HDFC reference prices. Recording will continue. Entries require a previous close.")
     exhaustion_map.clear()
     _exh_logged.clear()
+    _turn_shadow_logged.clear()
     if not RECORD_ONLY and ENABLE_EXHAUSTION_FILTER:
         _exh_map, _exh_meta = build_prior_exhaustion_map(
             historical_data, today_str,
@@ -641,7 +676,7 @@ async def stream_and_track():
         )
         if len(_exh_meta["prior_dates"]) < 3 or len(_exh_map) < 600:
             print(
-                f"[!] preload_intraday_history gave {len(_exh_meta['prior_dates'])} prior day(s) / {len(_exh_map)} syms "
+                f"[*] Preload had {len(_exh_meta['prior_dates'])} prior day(s) / {len(_exh_map)} syms "
                 f"({_exh_meta['prior_dates']}); loading exhaustion stats from hdfc_history_cache.pkl...",
                 flush=True,
             )
@@ -769,6 +804,28 @@ async def stream_and_track():
                 _ws_init["lh"].append(l_val)
             _ws_init["prev_c"] = c_val
             _ws_init["prev_vwap"] = (vwap_pv_map[sym] / vwap_vol_map[sym]) if vwap_vol_map.get(sym, 0) > 0 else c_val
+            if ENABLE_HTF_SLEEVE and _pc_w > 0 and b_t is not None:
+                _dg_hw = ((c_val - _pc_w) / _pc_w) * 100.0
+                if cum_turnover_map[sym] >= HTF_RANK_MIN_TURN_INR and _dg_hw > 0 and _b_ts_w:
+                    htf_lb_snaps.setdefault(_b_ts_w, {})[sym] = _dg_hw
+                _hs_hw = htf_live_state.setdefault(sym, {"imp_min": None, "imp_hi": 0.0, "dead": False})
+                if not _hs_hw["dead"]:
+                    _cm_hw = minute_number(b_t)
+                    _vw_hw = (vwap_pv_map[sym] / vwap_vol_map[sym]) if vwap_vol_map.get(sym, 0) > 0 else c_val
+                    if _hs_hw["imp_min"] is None:
+                        if b_t <= HTF_CUTOFF and _dg_hw >= HTF_MIN_IMPULSE_PCT and cum_turnover_map[sym] >= HTF_MIN_IMPULSE_TURN_INR:
+                            _hs_hw["imp_min"] = _cm_hw
+                            _hs_hw["imp_hi"] = day_high_map.get(sym, h_val)
+                    else:
+                        _el_hw = _cm_hw - _hs_hw["imp_min"]
+                        if b_t > HTF_CUTOFF or _el_hw >= HTF_MAX_BASE_BARS:
+                            _hs_hw["dead"] = True
+                        elif c_val < _vw_hw * HTF_VWAP_TOL or (_hs_hw["imp_hi"] > 0 and (_hs_hw["imp_hi"] - l_val) / _hs_hw["imp_hi"] * 100.0 > HTF_MAX_PULLBACK_PCT):
+                            _hs_hw["dead"] = True
+                        elif _el_hw >= HTF_MIN_BASE_BARS and c_val > _hs_hw["imp_hi"] and c_val > o_val:
+                            _hs_hw["dead"] = True
+                        elif _el_hw < HTF_MIN_BASE_BARS and h_val > _hs_hw["imp_hi"]:
+                            _hs_hw["imp_hi"] = h_val
             if stair_tracker is not None and _b_ts_w and _pc_w > 0:
                 stair_tracker.update_1m_bar(sym, _b_ts_w, o_val, h_val, l_val, c_val, b_vol, _pc_w)
 
@@ -813,10 +870,27 @@ async def stream_and_track():
     if hasattr(trader, "log_file"):
         print(f"[*] Trades Journal      : {trader.log_file.name}")
     print("=" * 72 + "\n")
+    _start_t = now_ist().time()
+    if _start_t < WS_CONNECT_START:
+        print(
+            f"[*] Pre-market standby ({_start_t.strftime('%H:%M:%S')} IST): waiting until "
+            f"{WS_CONNECT_START.strftime('%H:%M:%S')} IST before opening WebSockets (prevents early-morning freeze).",
+            flush=True,
+        )
+        if _start_t < dtime(7, 45):
+            print(
+                "[!] WARNING: InvestRight tokens expire after ~8h. If you ran auth.py before 07:45 IST, "
+                "re-run `python auth.py` after 09:00 IST so your token stays valid through 15:30 IST.",
+                flush=True,
+            )
 
     sig = inspect.signature(websockets.connect)
     header_param = "additional_headers" if "additional_headers" in sig.parameters else "extra_headers"
-    ws_options = {header_param: headers, "ping_interval": 25, "ping_timeout": 25}
+    ws_options = {header_param: headers, "ping_interval": 30, "ping_timeout": 40}
+    if "open_timeout" in sig.parameters:
+        ws_options["open_timeout"] = 20
+    if "close_timeout" in sig.parameters:
+        ws_options["close_timeout"] = 10
 
     def scan_preopen_gappers(now_dt, mark_triggered: bool = False) -> list:
         ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -908,14 +982,17 @@ async def stream_and_track():
                     is_sh_p = bool(getattr(pend["alert"], "is_short_orl", False))
                     is_tg_p = bool(getattr(pend["alert"], "is_top_gainer", False))
                     is_vr_p = bool(getattr(pend["alert"], "is_vrev", False))
+                    is_htf_p = bool(getattr(pend["alert"], "is_htf", False))
                     pend_cutoff = (
-                        dtime(14, 17) if is_vr_p else (
-                            dtime(14, 27) if getattr(pend["alert"], "is_pm_wash", False) else (
-                                dtime(13, 32) if (is_sh_p or is_tg_p) else dtime(12, 32)
+                        dtime(12, 3) if is_htf_p else (
+                            dtime(14, 17) if is_vr_p else (
+                                dtime(14, 27) if getattr(pend["alert"], "is_pm_wash", False) else (
+                                    dtime(13, 32) if (is_sh_p or is_tg_p) else dtime(12, 32)
+                                )
                             )
                         )
                     )
-                    px_ok = (0 < close_p <= pend["trigger_close"]) if is_sh_p else (close_p >= pend["trigger_close"])
+                    px_ok = ((0 < close_p <= pend["trigger_close"]) if is_sh_p else (close_p >= pend["trigger_close"])) and (not is_htf_p or vol > 0)
                     if t_obj < pend_cutoff and px_ok and close_p <= MAX_ENTRY_PRICE:
                         cand = pend["alert"]
                         if cand.direction in ("TOP GAINER SURGE", "GRADUAL CLIMBER"):
@@ -925,6 +1002,7 @@ async def stream_and_track():
                             if not cand.confirmation_scale:
                                 print(f"[SKIP] {symbol} {bar['timestamp']} failed breakout confirmation")
                                 continue
+                            cand.confirm_turnover_inr = cum_turnover_map.get(symbol, 0.0) + turnover
                         cand.current_price = close_p
                         cand.timestamp = bar["timestamp"]
                         cand.price_change_pct = ((close_p - prev_close) / prev_close) * 100.0
@@ -1171,7 +1249,64 @@ async def stream_and_track():
                             "atr_pct": atr_pct_map.get(symbol, 1.0),
                         }
                     else:
+                        cand_t.confirm_turnover_inr = cturn_t
                         alerts_found.append((sc_t, cand_t))
+
+            if ENABLE_HTF_SLEEVE:
+                _dg_hl = ((close_p - prev_close) / prev_close) * 100.0
+                _ct_hl = cum_turnover_map.get(symbol, 0.0)
+                if _ct_hl >= HTF_RANK_MIN_TURN_INR and _dg_hl > 0:
+                    htf_lb_snaps.setdefault(bar["timestamp"], {})[symbol] = _dg_hl
+                _hs_hl = htf_live_state.setdefault(symbol, {"imp_min": None, "imp_hi": 0.0, "dead": False})
+                if not _hs_hl["dead"]:
+                    if _hs_hl["imp_min"] is None:
+                        if t_obj <= HTF_CUTOFF and _dg_hl >= HTF_MIN_IMPULSE_PCT and _ct_hl >= HTF_MIN_IMPULSE_TURN_INR:
+                            _hs_hl["imp_min"] = minute
+                            _hs_hl["imp_hi"] = day_high_map.get(symbol, high_p)
+                    else:
+                        _el_hl = minute - _hs_hl["imp_min"]
+                        if t_obj > HTF_CUTOFF or _el_hl >= HTF_MAX_BASE_BARS:
+                            _hs_hl["dead"] = True
+                        elif close_p < vwap * HTF_VWAP_TOL or (_hs_hl["imp_hi"] > 0 and (_hs_hl["imp_hi"] - low_p) / _hs_hl["imp_hi"] * 100.0 > HTF_MAX_PULLBACK_PCT):
+                            _hs_hl["dead"] = True
+                        elif _el_hl >= HTF_MIN_BASE_BARS and close_p > _hs_hl["imp_hi"] and close_p > open_p:
+                            _hs_hl["dead"] = True
+                            if (
+                                HTF_MIN_DAY_GAIN_PCT <= _dg_hl <= HTF_MAX_DAY_GAIN_PCT
+                                and _ct_hl >= HTF_MIN_BRK_TURN_INR
+                                and close_p <= MAX_ENTRY_PRICE
+                                and has_entry_history(minutes, minute, "HIGH TIGHT FLAG", late=late_session)
+                            ):
+                                cand_h = SpikeAlert(
+                                    symbol=symbol,
+                                    timestamp=bar["timestamp"],
+                                    current_price=close_p,
+                                    price_change_pct=_dg_hl,
+                                    current_volume=vol,
+                                    avg_volume=avg_vol,
+                                    rvol=rvol,
+                                    buy_ratio=1.0,
+                                    direction="HIGH TIGHT FLAG",
+                                    is_range_breakout=True,
+                                )
+                                cand_h.is_htf = True
+                                cand_h.trigger_stamp = bar["timestamp"]
+                                cand_h.htf_risk_inr = HTF_RISK_INR
+                                cand_h.htf_sl_pct = HTF_SL_PCT
+                                cand_h.htf_trail_drop_pct = HTF_TRAIL_DROP_PCT
+                                cand_h.atr_pct = atr_pct_map.get(symbol, 1.0)
+                                if CONFIRM_1BAR:
+                                    pending_confirmations[(symbol, "HTF")] = {
+                                        "trigger_close": close_p,
+                                        "score": _dg_hl * 10.0,
+                                        "alert": cand_h,
+                                        "atr_pct": atr_pct_map.get(symbol, 1.0),
+                                    }
+                                else:
+                                    cand_h.confirm_turnover_inr = _ct_hl
+                                    alerts_found.append((_dg_hl * 10.0, cand_h))
+                        elif _el_hl < HTF_MIN_BASE_BARS and high_p > _hs_hl["imp_hi"]:
+                            _hs_hl["imp_hi"] = high_p
 
             if (
                 ENABLE_TOP_LOSER
@@ -1343,6 +1478,7 @@ async def stream_and_track():
                         "atr_pct": atr_pct_map.get(symbol, 1.0),
                     }
                 else:
+                    candidate.confirm_turnover_inr = cum_turnover_map.get(symbol, 0.0)
                     triggered_today.add(symbol)
                     alerts_found.append((score, candidate))
         return alerts_found
@@ -1498,6 +1634,34 @@ async def stream_and_track():
                 if b_tot >= 100 and not (WASH_MIN_BREADTH_PCT <= b_ratio < MIN_MARKET_BREADTH_PCT):
                     continue
                 eligible.append((sc_a, al_a))
+            elif getattr(al_a, "is_htf", False):
+                al_a.is_exc = False
+                if not ENABLE_HTF_SLEEVE or now_t.time() > dtime(12, 3):
+                    continue
+                if getattr(trader, "htf_trades_today", 0) >= HTF_MAX_TRADES_PER_DAY:
+                    continue
+                if getattr(trader, "realized_net_today", 0.0) > 0.0:
+                    continue
+                _htf_b = (leaderboard.breadth.get(al_a.timestamp) if (PAPER_SESSION and leaderboard is not None) else None)
+                if _htf_b is None:
+                    _htf_b = b_ratio if b_tot >= 100 else None
+                _htf_red_ok = (_htf_b is not None and _htf_b < HTF_MAX_BREADTH_PCT)
+                _htf_post_ok = (
+                    HTF_ENABLE_POST_BASE_NON_GREEN
+                    and getattr(trader, "trades_today", 0) > 0
+                    and getattr(trader, "realized_net_today", 0.0) <= 0.0
+                )
+                if not (_htf_red_ok or _htf_post_ok):
+                    continue
+                _sl_done = getattr(trader, "sl_today", 0)
+                al_a.htf_risk_inr = HTF_POST_SL_RISK_INR if _sl_done > 0 else HTF_RISK_INR
+                _htf_why = "RED<40%" if _htf_red_ok else f"POST-BASE(sl={_sl_done})"
+                print(f"\n  --> [[HTF] ARMED: {al_a.symbol} | {_htf_why} | risk=₹{al_a.htf_risk_inr:,.0f}]")
+                _snap_h = htf_lb_snaps.get(getattr(al_a, "trigger_stamp", ""), {})
+                _top_h = [s_nm for s_nm, _ in sorted(_snap_h.items(), key=lambda kv: kv[1], reverse=True)[:HTF_MAX_RANK]]
+                if al_a.symbol not in _top_h:
+                    continue
+                eligible.append((sc_a, al_a))
             elif getattr(al_a, "is_top_gainer", False):
                 al_a.is_exc = False
                 if not ENABLE_TOP_GAINER or now_t.time() > dtime(13, 33) or al_a.symbol in top_gainer_fired:
@@ -1567,6 +1731,8 @@ async def stream_and_track():
         scored_alerts = eligible
 
         def _sleeve_prio(al_obj):
+            if getattr(al_obj, "is_htf", False):
+                return 4
             if getattr(al_obj, "is_stair", False):
                 return 3
             if getattr(al_obj, "is_top_loser", False) or getattr(al_obj, "is_vrev", False):
@@ -1633,7 +1799,7 @@ async def stream_and_track():
                     continue
                 if (getattr(alert, "is_short_orl", False) or getattr(alert, "is_top_loser", False)
                         or alert.direction not in {"OPENING GAP SURGE", "GRADUAL CLIMBER",
-                                                    "TOP GAINER SURGE", "PM WASHOUT RECLAIM"}):
+                                                    "TOP GAINER SURGE", "PM WASHOUT RECLAIM", "HIGH TIGHT FLAG"}):
                     print(f"[{_mode_tag}] Skipped {alert.symbol} due to blocked direction ({alert.direction}).", flush=True)
                     continue
                 _fill_px = last_ltp.get(alert.symbol, alert.current_price)
@@ -1642,6 +1808,31 @@ async def stream_and_track():
                     continue
                 if getattr(alert, "rising", None) and trader.trades_today:
                     continue
+                if alert.direction in ("TOP GAINER SURGE", "GRADUAL CLIMBER") and MAX_MOM_TURNOVER_CR > 0:
+                    _turn_inr = getattr(alert, "confirm_turnover_inr", None)
+                    if _turn_inr is None:
+                        _turn_inr = cum_turnover_map.get(alert.symbol, 0.0)
+                    _turn_cr = _turn_inr / 1e7
+                    if _turn_cr > MAX_MOM_TURNOVER_CR:
+                        if ENFORCE_MOM_TURNOVER_CAP:
+                            print(
+                                f"[{_mode_tag}] [TURN-SKIP] {alert.symbol} {alert.direction} "
+                                f"| cum_turn=₹{_turn_cr:.1f}Cr > ₹{MAX_MOM_TURNOVER_CR:.0f}Cr",
+                                flush=True,
+                            )
+                            continue
+                        if (alert.symbol not in _turn_shadow_logged
+                                and alert.symbol not in getattr(trader, "open_positions", {})
+                                and alert.symbol not in getattr(trader, "traded_syms_today", set())):
+                            _turn_shadow_logged.add(alert.symbol)
+                            _slot_st = "OPEN" if not getattr(trader, "open_positions", {}) else "BUSY"
+                            print(
+                                f"[{_mode_tag}] [TURN-SHADOW] WOULD SKIP {alert.symbol} {alert.direction} "
+                                f"| cum_turn=₹{_turn_cr:.1f}Cr > ₹{MAX_MOM_TURNOVER_CR:.0f}Cr "
+                                f"| slot={_slot_st} trades={getattr(trader, 'trades_today', 0)} "
+                                f"sl={getattr(trader, 'sl_today', 0)} (ENFORCE=False)",
+                                flush=True,
+                            )
                 entered = trader.evaluate_entry(
                     alert,
                     fill_price=_fill_px,
@@ -1956,27 +2147,76 @@ async def stream_and_track():
                 append_live_bars(sym, completed)
 
         sub_batches = [conn_tokens[i:i + 20] for i in range(0, len(conn_tokens), 20)]
+        import random as _ws_random, time as _ws_time
+        reconnect_attempt = 0
+        conn_ok_at = None
         while not shutdown.is_set():
+            if now_ist().time() < WS_CONNECT_START:
+                print(f"[*] [Socket {conn_id}] Standby until {WS_CONNECT_START.strftime('%H:%M:%S')} IST...", flush=True)
+                while not shutdown.is_set() and now_ist().time() < WS_CONNECT_START:
+                    await asyncio.sleep(1.0)
+                if shutdown.is_set():
+                    break
+                await asyncio.sleep((conn_id - 1) * 0.5)
             try:
-                print(f"[*] [Socket {conn_id}] Connecting ({len(conn_tokens)} stocks)...")
-                async with websockets.connect(ws_url, **ws_options) as ws:
+                stale_reconnect = False
+                fresh_token = get_access_token() or token
+                cur_ws_url = f"{WS_BASE}?api_key={API_KEY}&token={fresh_token}"
+                print(f"[*] [Socket {conn_id}] Connecting ({len(conn_tokens)} stocks)...", flush=True)
+                async with websockets.connect(cur_ws_url, **ws_options) as ws:
                     for chunk in sub_batches:
                         sub_items = [{"scripId": f"NSE_{tok_id}", "type": "ALL"} for tok_id in chunk]
                         await ws.send(json.dumps({"heart_beat": False, "subscribe": sub_items}))
                         await asyncio.sleep(0.05)
-                    print(f"[+] [Socket {conn_id}] Subscribed {len(conn_tokens)} stocks in {len(sub_batches)} batches.")
+                    print(f"[+] [Socket {conn_id}] Subscribed {len(conn_tokens)} stocks in {len(sub_batches)} batches.", flush=True)
+                    conn_ok_at = _ws_time.monotonic()
+                    last_quote_mono = conn_ok_at
+                    market_watch_mono = None
 
                     while not shutdown.is_set():
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                            q_before = stats["quotes"]
+                            process_message(raw)
+                            if stats["quotes"] > q_before:
+                                last_quote_mono = _ws_time.monotonic()
+                                if MARKET_OPEN <= now_ist().time() < MARKET_CLOSE:
+                                    reconnect_attempt = 0
                         except asyncio.TimeoutError:
-                            continue
-                        process_message(raw)
+                            pass
+                        cur_t = now_ist().time()
+                        if MARKET_OPEN <= cur_t < dtime(15, 29, 0):
+                            now_m = _ws_time.monotonic()
+                            if market_watch_mono is None:
+                                market_watch_mono = now_m
+                            silent_for = now_m - max(last_quote_mono, market_watch_mono)
+                            if silent_for >= WS_ZOMBIE_SILENCE_SEC:
+                                print(
+                                    f"\n[!] [Socket {conn_id}] No quotes for {silent_for:.0f}s during market hours (zombie feed). Forcing reconnect...",
+                                    flush=True,
+                                )
+                                stale_reconnect = True
+                                break
+                        else:
+                            market_watch_mono = None
+
+                if stale_reconnect and not shutdown.is_set():
+                    disconnected()
+                    conn_ok_at = None
+                    delay = min(15.0, 2.0 * (1.5 ** min(reconnect_attempt, 5))) + (conn_id - 1) * 0.7 + _ws_random.uniform(0.0, 1.0)
+                    reconnect_attempt += 1
+                    print(f"[*] [Socket {conn_id}] Re-subscribing after zombie feed in {delay:.1f}s...", flush=True)
+                    await asyncio.sleep(delay)
 
             except websockets.exceptions.ConnectionClosed as conn_err:
                 disconnected()
-                print(f"\n[!] [Socket {conn_id}] Disconnected ({conn_err}). Reconnecting in 3s...")
-                await asyncio.sleep(3)
+                if conn_ok_at is not None and (_ws_time.monotonic() - conn_ok_at) >= 120.0:
+                    reconnect_attempt = 0
+                conn_ok_at = None
+                delay = min(15.0, 2.0 * (1.5 ** min(reconnect_attempt, 5))) + (conn_id - 1) * 0.7 + _ws_random.uniform(0.0, 1.0)
+                reconnect_attempt += 1
+                print(f"\n[!] [Socket {conn_id}] Disconnected ({conn_err}). Reconnecting in {delay:.1f}s...")
+                await asyncio.sleep(delay)
             except Exception as e:
                 disconnected()
                 if _http_status(e) in (401, 403):
@@ -1986,8 +2226,13 @@ async def stream_and_track():
                         break
                     shutdown.set()
                     raise PermissionError("InvestRight rejected the session. Run auth.py first.") from None
-                print(f"\n[-] [Socket {conn_id}] Stream error: {type(e).__name__}. Reconnecting in 5s...")
-                await asyncio.sleep(5)
+                if conn_ok_at is not None and (_ws_time.monotonic() - conn_ok_at) >= 120.0:
+                    reconnect_attempt = 0
+                conn_ok_at = None
+                delay = min(15.0, 3.0 * (1.5 ** min(reconnect_attempt, 5))) + (conn_id - 1) * 0.7 + _ws_random.uniform(0.0, 1.0)
+                reconnect_attempt += 1
+                print(f"\n[-] [Socket {conn_id}] Stream error: {type(e).__name__}. Reconnecting in {delay:.1f}s...")
+                await asyncio.sleep(delay)
 
     sweeper = asyncio.create_task(housekeeping())
     try:
@@ -2072,14 +2317,15 @@ def main():
         except FileExistsError:
             raise SystemExit("This live session is already running.") from None
         try:
-            trader = make_tracker()
-            print(f"LIVE BROKER | slot ₹{SLOT_AMOUNT:,.2f} | max {MAX_TRADES_PER_DAY}/day", flush=True)
-            try:
-                asyncio.run(stream_and_track())
-            except KeyboardInterrupt:
-                print("Live session stopped by user.")
-            finally:
-                print(f"Live entries {trader.trades_today} | realized net INR {trader.realized_net_today:+,.2f}")
+            with _SessionLog(directory, "live"):
+                trader = make_tracker()
+                print(f"LIVE BROKER | slot ₹{SLOT_AMOUNT:,.2f} | max {MAX_TRADES_PER_DAY}/day", flush=True)
+                try:
+                    asyncio.run(stream_and_track())
+                except KeyboardInterrupt:
+                    print("Live session stopped by user.")
+                finally:
+                    print(f"Live entries {trader.trades_today} | realized net INR {trader.realized_net_today:+,.2f}")
         finally:
             try:
                 lock_file.unlink(missing_ok=True)
@@ -2096,26 +2342,121 @@ def main():
     except FileExistsError:
         raise SystemExit("This paper session is already running.") from None
     try:
-        mode_path = directory / "paper_mode.txt"
-        mode = "rising-confirmed-profit"
-        previous_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "baseline"
-        if (directory / "state.json").exists() and previous_mode != mode:
-            print(f"[!] Restoring earlier {previous_mode} state and limits. Mark today as a mixed session.")
-            mode = "mixed"
-        mode_path.write_text(mode, encoding="utf-8")
-        trader = make_trader(directory)
-        print(f"PAPER ONLY | {mode} | journal {trader.log_file} | no real orders",flush=True)
-        try:
-            asyncio.run(stream_and_track())
-        except KeyboardInterrupt:
-            print("Paper session stopped by user.")
-        finally:
-            print(f"Paper entries {trader.trades_today} | realized net INR {trader.realized_net_today:+,.2f}")
+        with _SessionLog(directory, "paper"):
+            mode_path = directory / "paper_mode.txt"
+            mode = "rising-confirmed-profit"
+            previous_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.exists() else "baseline"
+            if (directory / "state.json").exists() and previous_mode != mode:
+                print(f"[!] Restoring earlier {previous_mode} state and limits. Mark today as a mixed session.")
+                mode = "mixed"
+            mode_path.write_text(mode, encoding="utf-8")
+            trader = make_trader(directory)
+            print(f"PAPER ONLY | {mode} | journal {trader.log_file} | no real orders",flush=True)
+            try:
+                asyncio.run(stream_and_track())
+            except KeyboardInterrupt:
+                print("Paper session stopped by user.")
+            finally:
+                print(f"Paper entries {trader.trades_today} | realized net INR {trader.realized_net_today:+,.2f}")
     finally:
         try:
             lock_file.unlink(missing_ok=True)
         except Exception:
             pass
+
+
+class _TeeStream:
+    """Mirror stdout/stderr writes to session.log without risking live execution."""
+
+    def __init__(self, stream, log_file):
+        self._stream = stream
+        self._log_file = log_file
+
+    def write(self, data):
+        ret = self._stream.write(data) if self._stream is not None else len(data)
+        if data:
+            try:
+                self._log_file.write(data.replace("\r\n", "\n").replace("\r", "\n"))
+                if "\n" in data or "\r" in data:
+                    self._log_file.flush()
+            except Exception:
+                pass
+        return ret
+
+    def flush(self):
+        if self._stream is not None:
+            try:
+                self._stream.flush()
+            except Exception:
+                pass
+        try:
+            self._log_file.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        return bool(self._stream.isatty()) if self._stream is not None else False
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+class _SessionLog:
+    """Attach a per-session UTF-8 tee log strictly after acquiring session.lock."""
+
+    def __init__(self, directory, label):
+        self.path = directory / "session.log"
+        self.label = label
+        self._fh = None
+        self._orig_stdout = None
+        self._orig_stderr = None
+
+    def __enter__(self):
+        self._orig_stdout = sys.stdout
+        self._orig_stderr = sys.stderr
+        try:
+            self._fh = self.path.open("a", encoding="utf-8", errors="replace", buffering=1)
+            self._fh.write(
+                f"\n=== SESSION START ({self.label}) {now_ist().strftime('%Y-%m-%d %H:%M:%S IST')} "
+                f"| PID {os.getpid()} ===\n"
+            )
+            self._fh.flush()
+            sys.stdout = _TeeStream(self._orig_stdout, self._fh)
+            sys.stderr = _TeeStream(self._orig_stderr, self._fh)
+        except Exception as exc:
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except Exception:
+                    pass
+                self._fh = None
+            sys.stdout = self._orig_stdout
+            sys.stderr = self._orig_stderr
+            print(f"[!] Could not open session log {self.path}: {exc}", flush=True)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        fh = self._fh
+        self._fh = None
+        sys.stdout = self._orig_stdout
+        sys.stderr = self._orig_stderr
+        if fh is not None:
+            try:
+                if exc_type is not None and exc_type is not KeyboardInterrupt:
+                    fh.write(f"\n[!] EXIT EXCEPTION: {exc_type.__name__}: {exc_val}\n")
+                fh.write(
+                    f"=== SESSION END ({self.label}) {now_ist().strftime('%Y-%m-%d %H:%M:%S IST')} ===\n"
+                )
+                fh.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+        return False
+
 
 if __name__ == "__main__":
     main()

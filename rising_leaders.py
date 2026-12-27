@@ -44,6 +44,8 @@ class ClosedLeaderboard:
         self.first_top = {}
         self.breadth = {}
         self.last = ""
+        self._cov_skipped = 0
+        self._cov_in_drop = False
 
     def add(self, stamp, symbol, close, prior, turnover):
         if stamp <= self.last or prior <= 0 or close <= 0 or symbol not in self.order:
@@ -63,6 +65,15 @@ class ClosedLeaderboard:
             if len(values) >= self.minimum:
                 self.ranks[minute] = {s: i for i, s in enumerate(leaders, 1)}
                 self.breadth[minute] = sum(gain > 0 for gain, _ in values.values()) / len(values)
+                if self._cov_in_drop and len(self.order) >= 50:
+                    print(f"\n[+] [LEADERBOARD] Coverage recovered at {minute}: {len(values)}/{len(self.order)} symbols (skipped {self._cov_skipped} min).", flush=True)
+                self._cov_in_drop = False
+                self._cov_skipped = 0
+            else:
+                self._cov_skipped += 1
+                if len(self.order) >= 50 and (not self._cov_in_drop or self._cov_skipped % 5 == 0):
+                    print(f"\n[!] [LEADERBOARD] Low coverage at {minute}: {len(values)}/{len(self.order)} (<{self.minimum:.1f} min); rank snapshot skipped (#{self._cov_skipped}).", flush=True)
+                self._cov_in_drop = True
         self.last = stamp
 
     def signal(self, symbol, trigger, confirmation, prior_entries):
