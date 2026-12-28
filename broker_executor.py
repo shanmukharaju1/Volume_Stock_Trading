@@ -39,7 +39,7 @@ POLL_READ_TIMEOUT_SEC = 8.0
 MISSING_ORDER_GRACE_SEC = 30.0
 EXIT_RETRY_COOLDOWN_SEC = 5.0
 MAX_EXIT_REJECTS = 3
-REQUIRE_RECONCILIATION_HALT = False
+REQUIRE_RECONCILIATION_HALT = True
 
 # Keep False until live InvestRight payload shapes are verified.
 LIVE_ORDERS_APPROVED = True
@@ -613,7 +613,13 @@ class HDFCBrokerExecutor:
                 exch_id = str(row.get("exch_security_id") or "").strip()
                 sec_id = str(row.get("security_id") or "").strip()
                 try:
-                    tick_paise = int(float(row.get("tick_size") or 5))
+                    raw_tick = float(row.get("tick_size") or 5)
+                    if 0.0 < raw_tick < 1.0:
+                        tick_paise = max(int(round(raw_tick * 100.0)), 1)
+                    elif raw_tick >= 1.0:
+                        tick_paise = int(round(raw_tick))
+                    else:
+                        tick_paise = 5
                 except ValueError:
                     tick_paise = 5
                 if exch_id and sec_id:
@@ -881,8 +887,12 @@ class HDFCBrokerExecutor:
         rows = _extract_broker_rows(resp.json(), allow_empty=False)
         parsed = [_parse_order_record(r) for r in rows]
         matches = [r for r in parsed if r["order_id"] == str(order_id)]
-        if len(matches) != 1:
-            raise ValueError(f"Expected 1 match for order_id={order_id}, got {len(matches)}")
+        if not matches:
+            raise ValueError(f"Expected >=1 match for order_id={order_id}, got 0")
+        if len(matches) > 1:
+            term = FILLED_STATUSES | TERMINAL_NON_FILL_STATUSES
+            matches.sort(key=lambda r: (r["status"] in term, r["filled_qty"], _parse_order_ts(r["order_timestamp"]) or datetime.min))
+            return matches[-1]
         return matches[0]
 
     def _poll_order_once(self, order_id: str) -> tuple[str, int, float, str]:
@@ -1407,7 +1417,7 @@ class HDFCBrokerExecutor:
             pos_sl_pct = min(max(1.3 * (atr_pct if atr_pct and atr_pct > 0 else 1.0), 0.85), 1.5)
             pos_tr_drop = 1.2
         elif is_htf:
-            pos_sl_pct = float(getattr(alert, "htf_sl_pct", 2.5) or 2.5)
+            pos_sl_pct = float(getattr(alert, "htf_sl_pct", 1.75) or 1.75)
             pos_tr_drop = float(getattr(alert, "htf_trail_drop_pct", 2.5) or 2.5)
         elif atr_pct and atr_pct > 0 and self.atr_sl_mult:
             pos_sl_pct = min(max(self.atr_sl_mult * atr_pct, self.atr_sl_min_pct), self.atr_sl_max_pct)
@@ -1573,15 +1583,27 @@ class HDFCBrokerExecutor:
         if self._has_unresolved_symbol_order(symbol):
             print(f"  --> [SKIPPED EXIT {symbol}: unresolved order already pending reconciliation]")
             return
+        reason_u = str(reason or "").upper()
+        is_eod_exit = "EOD" in reason_u
+        is_urgent_exit = is_eod_exit or ("SL" in reason_u) or ("MAX_LOSS" in reason_u)
         last_attempt = float(pos.get("last_exit_attempt_ts") or 0.0)
-        if self.is_live and last_attempt > 0 and (time.monotonic() - last_attempt) < EXIT_RETRY_COOLDOWN_SEC:
+        if self.is_live and not is_eod_exit and last_attempt > 0 and (time.monotonic() - last_attempt) < EXIT_RETRY_COOLDOWN_SEC:
             return
 
         pos["closing"] = True
         is_short = bool(pos.get("is_short", False))
         exit_side = "BUY" if is_short else "SELL"
         product_type = "INTRADAY" if is_short else _norm_product(pos.get("product") or "DELIVERY")
-        exit_mult = (1.0 + EXIT_SLIPPAGE_PCT) if is_short else (1.0 - EXIT_SLIPPAGE_PCT)
+        rej_so_far = int(pos.get("exit_reject_count") or 0)
+        if rej_so_far >= 2:
+            eff_exit_slip = max(EXIT_SLIPPAGE_PCT, 0.015)
+        elif rej_so_far == 1:
+            eff_exit_slip = max(EXIT_SLIPPAGE_PCT, 0.008)
+        elif is_urgent_exit:
+            eff_exit_slip = max(EXIT_SLIPPAGE_PCT, 0.004)
+        else:
+            eff_exit_slip = EXIT_SLIPPAGE_PCT
+        exit_mult = (1.0 + eff_exit_slip) if is_short else (1.0 - eff_exit_slip)
         limit_price = round_to_tick(current_price * exit_mult, pos["tick_paise"])
         pos["last_exit_limit_px"] = limit_price
 

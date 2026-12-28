@@ -72,7 +72,7 @@ HTF_RISK_INR = 2500.0               # Risk-sized cap (₹2,500 / 2.5% -> ₹99,5
 HTF_POST_SL_RISK_INR = 2500.0        # Post-SL HTF risk cap (mode=ALL_HTF_3.5)
 HTF_ENABLE_POST_BASE_NON_GREEN = True
 FULL_CONFIRMATION_SCALE = True      # P2: deploy full 1.0x slot on wide-bar confirmations (fixed 1L)  # Also unlock HTF when trades_today > 0 and net <= 0
-HTF_SL_PCT = 2.5
+HTF_SL_PCT = 1.75
 HTF_TRAIL_ACTIVATE_PCT = 5.0
 HTF_TRAIL_DROP_PCT = 2.5
 HTF_PROG_TRAIL_ACTIVATE_PCT = 8.0
