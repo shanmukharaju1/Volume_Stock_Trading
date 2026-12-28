@@ -437,7 +437,7 @@ class PaperTrader:
             pos_sl_pct = min(max(1.3 * (atr_pct if atr_pct and atr_pct > 0 else 1.0), 0.85), 1.5)
             pos_tr_drop = 1.2
         elif is_htf:
-            pos_sl_pct = float(getattr(alert, "htf_sl_pct", 2.5) or 2.5)
+            pos_sl_pct = float(getattr(alert, "htf_sl_pct", 1.75) or 1.75)
             pos_tr_drop = float(getattr(alert, "htf_trail_drop_pct", 2.5) or 2.5)
         elif atr_pct and atr_pct > 0 and self.atr_sl_mult:
             pos_sl_pct = min(max(self.atr_sl_mult * atr_pct, self.atr_sl_min_pct), self.atr_sl_max_pct)
