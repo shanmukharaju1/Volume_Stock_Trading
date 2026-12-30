@@ -55,6 +55,8 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
                 eff_ht = ranked.HTF_PROG_TRAIL_DROP_PCT if gain >= ranked.HTF_PROG_TRAIL_ACTIVATE_PCT else ranked.HTF_TRAIL_DROP_PCT
                 stops.append((peak * (1 - eff_ht / 100), "htf_trail"))
         else:
+            if gain < 0.30:
+                stops.append((entry * 0.995, "SL"))
             if rule in ("retention", "recovery", "profit"):
                 threshold = STALL_PEAK_FRACTION if rule == "profit" else .01
                 floor = stalled_breakout_floor(entry, peak, held, peak_fraction=threshold)

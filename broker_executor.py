@@ -2050,11 +2050,18 @@ class HDFCBrokerExecutor:
         if is_bar_close:
             pos["bars_held"] = pos.get("bars_held", 0) + 1
         bars_held = pos.get("bars_held", 0)
+        no_ft_sl = float(getattr(self, "no_ft_sl_pct", 0.50))
+        no_ft_pk = float(getattr(self, "no_ft_max_peak_pct", 0.30))
         if self.is_live and (
-            prior_peak < entry_px * (1.0 + STALL_PEAK_FRACTION) <= peak_px
+            (no_ft_pk > 0 and prior_peak < entry_px * (1.0 + no_ft_pk / 100.0) <= peak_px)
+            or prior_peak < entry_px * (1.0 + STALL_PEAK_FRACTION) <= peak_px
             or prior_peak < entry_px * 1.02 <= peak_px
         ):
             self._save_daily_state()
+
+        if no_ft_sl > 0 and peak_px < entry_px * (1.0 + no_ft_pk / 100.0) and current_price <= entry_px * (1.0 - no_ft_sl / 100.0):
+            self._exit_position(symbol, current_price, f"NO_FT_SL(-{no_ft_sl:.2f}%)")
+            return
 
         if self.tier1_be_activate_pct and peak_px >= entry_px * (1.0 + self.tier1_be_activate_pct / 100.0):
             if current_price <= entry_px * (1.0 + self.tier1_be_lock_pct / 100.0):

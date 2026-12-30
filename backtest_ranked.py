@@ -899,6 +899,15 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                     elif (buy_px - exit_px) * qty_shares >= day_loss_cap + realized_pnl_today:
                         reason = f"MAX_LOSS(-₹{day_loss_cap:,.0f})"
                     break
+                if prev_pk < buy_px * 1.003 and lo <= buy_px * 0.995:
+                    exit_px = min(float(b["open"]), buy_px * 0.995)
+                    exit_ts = b_ts
+                    reason = "NO_FT_SL(-0.50%)"
+                    if sl_pct and exit_px <= buy_px * (1.0 - sl_pct / 100.0):
+                        reason = f"ATR_SL(-{sl_pct:.2f}%)"
+                    elif (buy_px - exit_px) * qty_shares >= day_loss_cap + realized_pnl_today:
+                        reason = f"MAX_LOSS(-₹{day_loss_cap:,.0f})"
+                    break
             if hi > peak_px:
                 peak_px = hi
             gap_be_mult = 1.014 if (is_gap and sl_pct <= 0.60) else 1.020

@@ -701,6 +701,13 @@ class PaperTrader:
             pos.bars_held += 1
         bars_held = pos.bars_held
 
+        # 1d-0. Early No-Follow-Through Stop (-0.50% while peak < +0.30%)
+        no_ft_sl = float(getattr(self, "no_ft_sl_pct", 0.50))
+        no_ft_pk = float(getattr(self, "no_ft_max_peak_pct", 0.30))
+        if no_ft_sl > 0 and peak_px < entry_px * (1.0 + no_ft_pk / 100.0) and current_price <= entry_px * (1.0 - no_ft_sl / 100.0):
+            self._exit_position(symbol, current_price, timestamp, f"NO_FT_SL(-{no_ft_sl:.2f}%)")
+            return
+
         # 1d-1. Tier-1 Cost-Free Lock
         if self.tier1_be_activate_pct and peak_px >= entry_px * (1.0 + self.tier1_be_activate_pct / 100.0):
             if current_price <= entry_px * (1.0 + self.tier1_be_lock_pct / 100.0):
