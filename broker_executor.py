@@ -373,6 +373,7 @@ class HDFCBrokerExecutor:
         self.reconciliation_reason = ""
         self.last_reconciled_at = ""
         self._ext_ref_seq = time.time_ns() % 1_000_000
+        self._last_pos_sync_mono: dict[str, float] = {}
 
         self.trades_today = 0
         self.htf_trades_today = 0
@@ -1151,6 +1152,115 @@ class HDFCBrokerExecutor:
             f"| Day Realized: ₹{self.realized_pnl_today:+,.2f} | OrderID: {order_id} ({fill_state}){halt_msg}\n"
         )
 
+    def _extract_broker_tday_qty(self, positions: list[dict]) -> dict[tuple[str, str], int]:
+        broker_tday_qty: dict[tuple[str, str], int] = {}
+        for p in positions:
+            sec_id = str(p.get("security_id") or p.get("securityId") or "").strip()
+            prod = _norm_product(p.get("product"))
+            if not sec_id:
+                continue
+            t_net = _parse_int_field(p, ("t_day_net_qty", "tDayNetQty"), required=False, allow_negative=True)
+            if t_net is None:
+                tb = _parse_int_field(p, ("t_day_buy_quantity", "tDayBuyQuantity"), required=False) or 0
+                ts = _parse_int_field(p, ("t_day_sell_qty", "tDaySellQty"), required=False) or 0
+                cf_b = _parse_int_field(p, ("cf_buy_qty", "cfBuyQty"), required=False) or 0
+                cf_s = _parse_int_field(p, ("cf_sell_qty", "cfSellQty"), required=False) or 0
+                if tb or ts:
+                    t_net = tb - ts
+                elif cf_b == 0 and cf_s == 0:
+                    t_net = _parse_int_field(p, ("net_qty", "netQty"), required=False, allow_negative=True) or 0
+                else:
+                    t_net = 0
+            key = (sec_id, prod)
+            broker_tday_qty[key] = broker_tday_qty.get(key, 0) + int(t_net)
+        return broker_tday_qty
+
+    def _find_external_exit_fill(
+        self,
+        security_id: str,
+        product: str,
+        exit_side: str,
+        needed_qty: int,
+        entry_time: str,
+        fallback_px: float,
+    ) -> tuple[bool, float, str, str]:
+        entry_dt = _parse_order_ts(str(entry_time or ""))
+        try:
+            orders = self.fetch_all_orders()
+            trades = self.fetch_all_trades()
+        except Exception as exc:
+            return False, float(fallback_px), f"EXT_FALLBACK({type(exc).__name__})", "EXTERNAL"
+        trades_by_oid: dict[str, list[dict]] = {}
+        for t in trades:
+            oid = str(t.get("order_id") or t.get("orderId") or "").strip()
+            if oid:
+                trades_by_oid.setdefault(oid, []).append(t)
+
+        cands = []
+        for o in orders:
+            if o["security_id"] != str(security_id) or o["product"] != _norm_product(product) or o["side"] != _norm_side(exit_side):
+                continue
+            if o["filled_qty"] <= 0:
+                continue
+            if o["status"] not in FILLED_STATUSES and o["status"] not in TERMINAL_NON_FILL_STATUSES:
+                continue
+            ord_dt = _parse_order_ts(o.get("order_timestamp") or "")
+            if entry_dt is not None and ord_dt is not None and (ord_dt - entry_dt).total_seconds() < -5.0:
+                continue
+            cands.append((ord_dt or datetime.min, o))
+        if not cands:
+            return False, float(fallback_px), "EXT_NO_ORDER_MATCH", "EXTERNAL"
+
+        cands.sort(key=lambda pair: pair[0], reverse=True)
+        matched_qty = 0
+        matched_val = 0.0
+        matched_oids = []
+        srcs = []
+        for _, o in cands:
+            if matched_qty >= needed_qty:
+                break
+            px_ok, px_val, px_src = self._resolve_fill_price(o, trades_override=trades_by_oid.get(o["order_id"]))
+            if not px_ok or px_val <= 0:
+                continue
+            take_q = min(int(o["filled_qty"]), needed_qty - matched_qty)
+            matched_qty += take_q
+            matched_val += px_val * take_q
+            matched_oids.append(o["order_id"])
+            srcs.append(px_src)
+        if matched_qty > 0 and matched_val > 0:
+            avg_px = round(matched_val / matched_qty, 4)
+            return True, avg_px, f"EXT_SYNC[{srcs[0]}]", ",".join(matched_oids)
+        return False, float(fallback_px), "EXT_NO_PRICE", cands[0][1]["order_id"]
+
+    def _sync_external_exit(
+        self,
+        symbol: str,
+        pos: dict,
+        close_qty: int,
+        fallback_px: float,
+        reason: str,
+        *,
+        is_partial: bool = False,
+    ) -> None:
+        is_short = bool(pos.get("is_short", False))
+        exit_side = "BUY" if is_short else "SELL"
+        prod = "INTRADAY" if is_short else _norm_product(pos.get("product") or "DELIVERY")
+        found, ex_px, px_src, ex_oid = self._find_external_exit_fill(
+            str(pos["security_id"]), prod, exit_side, int(close_qty),
+            str(pos.get("entry_time") or ""), float(fallback_px),
+        )
+        pos["closing"] = False
+        pos.pop("exit_order_id", None)
+        pos.pop("exit_ext_ref", None)
+        self._log_exec_audit(
+            symbol, exit_side, float(fallback_px), float(fallback_px), float(ex_px),
+            int(close_qty), int(close_qty), px_src if found else "EXTERNAL_FALLBACK",
+            reason, float(pos.get("stop_loss_pct", self.stop_loss_pct)), order_id=ex_oid,
+        )
+        self._apply_exit_fill(
+            symbol, int(close_qty), float(ex_px), reason, ex_oid, px_src, is_terminal_partial=is_partial
+        )
+
     def reconcile_with_broker(self, *, confirm_missing: bool = False, strict_all_symbols: bool = True) -> tuple[bool, str]:
         """Reconcile pending_orders & open_positions against HDFC orders, trades, and cumulative-positions."""
         notes = []
@@ -1176,26 +1286,7 @@ class HDFCBrokerExecutor:
                 trades_by_oid.setdefault(oid, []).append(t)
 
         # Aggregate broker T-day net quantities by (security_id, normalized product).
-        broker_tday_qty: dict[tuple[str, str], int] = {}
-        for p in positions:
-            sec_id = str(p.get("security_id") or p.get("securityId") or "").strip()
-            prod = _norm_product(p.get("product"))
-            if not sec_id:
-                continue
-            t_net = _parse_int_field(p, ("t_day_net_qty", "tDayNetQty"), required=False, allow_negative=True)
-            if t_net is None:
-                tb = _parse_int_field(p, ("t_day_buy_quantity", "tDayBuyQuantity"), required=False) or 0
-                ts = _parse_int_field(p, ("t_day_sell_qty", "tDaySellQty"), required=False) or 0
-                cf_b = _parse_int_field(p, ("cf_buy_qty", "cfBuyQty"), required=False) or 0
-                cf_s = _parse_int_field(p, ("cf_sell_qty", "cfSellQty"), required=False) or 0
-                if tb or ts:
-                    t_net = tb - ts
-                elif cf_b == 0 and cf_s == 0:
-                    t_net = _parse_int_field(p, ("net_qty", "netQty"), required=False, allow_negative=True) or 0
-                else:
-                    t_net = 0
-            key = (sec_id, prod)
-            broker_tday_qty[key] = broker_tday_qty.get(key, 0) + int(t_net)
+        broker_tday_qty = self._extract_broker_tday_qty(positions)
 
         claimed_oids = {
             str(po.get("order_id") or "").strip()
@@ -1594,6 +1685,27 @@ class HDFCBrokerExecutor:
         is_short = bool(pos.get("is_short", False))
         exit_side = "BUY" if is_short else "SELL"
         product_type = "INTRADAY" if is_short else _norm_product(pos.get("product") or "DELIVERY")
+        if self.is_live and not is_short:
+            _b_key = (str(pos["security_id"]), product_type)
+            _cur_qty = int(pos["quantity"])
+            try:
+                _b_qty_map = self._extract_broker_tday_qty(self.fetch_cumulative_positions())
+                _b_qty = _b_qty_map.get(_b_key)
+            except Exception as _pos_exc:
+                _b_qty = None
+                print(f"[!] Pre-exit position check failed for {symbol} ({type(_pos_exc).__name__}: {_pos_exc}) — proceeding.")
+            if _b_qty is not None and _b_qty <= 0:
+                print(f"[+] {symbol}: broker {_b_key} already flat (t_day_net_qty={_b_qty}) — syncing external close.")
+                self._sync_external_exit(symbol, pos, _cur_qty, current_price, f"EXT_CLOSE({reason})")
+                return
+            if _b_qty is not None and 0 < _b_qty < _cur_qty:
+                _ext_qty = _cur_qty - _b_qty
+                print(f"[!] {symbol}: broker holds {_b_qty}/{_cur_qty} {product_type} — syncing {_ext_qty} externally closed.")
+                self._sync_external_exit(symbol, pos, _ext_qty, current_price, f"EXT_PARTIAL({reason})", is_partial=True)
+                pos = self.open_positions.get(symbol)
+                if not pos:
+                    return
+                pos["closing"] = True
         rej_so_far = int(pos.get("exit_reject_count") or 0)
         if rej_so_far >= 2:
             eff_exit_slip = max(EXIT_SLIPPAGE_PCT, 0.015)
@@ -1685,17 +1797,75 @@ class HDFCBrokerExecutor:
             return
 
         if res.outcome == "AMBIGUOUS":
-            # Keep pos["closing"] = True so no duplicate SELL can be placed.
-            pending_exit["status"] = "AMBIGUOUS"
-            pending_exit["order_id"] = res.order_id
-            pending_exit["note"] = res.message
-            pending_exit["updated_at"] = now_ist().strftime("%Y-%m-%d %H:%M:%S")
-            self._log_exec_audit(
-                symbol, exit_side, current_price, limit_price, 0.0, orig_qty, 0,
-                "AMBIGUOUS", res.message, pos.get("stop_loss_pct", self.stop_loss_pct), ext_ref=ext_ref, order_id=res.order_id,
-            )
-            self._require_review(symbol, f"Ambiguous exit submission ({res.message})")
-            return
+            resolved_oid = res.order_id
+            if not resolved_oid:
+                time.sleep(1.5)
+                try:
+                    _all_ord = self.fetch_all_orders()
+                    _b_qty_map = self._extract_broker_tday_qty(self.fetch_cumulative_positions())
+                    _b_key = (str(pos["security_id"]), product_type)
+                    _b_qty = _b_qty_map.get(_b_key)
+                    _claimed = {
+                        str(po.get("order_id") or "").strip()
+                        for _k, po in self.pending_orders.items()
+                        if _k != ext_ref and po.get("order_id")
+                    }
+                    _pend_dt = _parse_order_ts(created_ts)
+                    _cands = []
+                    for _o in _all_ord:
+                        if not _o["order_id"] or _o["order_id"] in _claimed:
+                            continue
+                        if _o["security_id"] != str(pos["security_id"]) or _o["product"] != product_type or _o["side"] != exit_side:
+                            continue
+                        if _o["order_qty"] != orig_qty or _o["price"] <= 0 or abs(_o["price"] - limit_price) > 0.001:
+                            continue
+                        _odt = _parse_order_ts(_o.get("order_timestamp") or "")
+                        if _pend_dt is None or _odt is None:
+                            continue
+                        if -5.0 <= (_odt - _pend_dt).total_seconds() <= 120.0:
+                            _cands.append(_o)
+                    if len(_cands) == 1:
+                        resolved_oid = _cands[0]["order_id"]
+                        print(f"[+] Recovered AMBIGUOUS exit for {symbol}: matched OrderID {resolved_oid} in Order Book.")
+                    elif len(_cands) == 0 and not is_short and _b_qty is not None and _b_qty <= 0:
+                        self.pending_orders.pop(ext_ref, None)
+                        pos.pop("exit_ext_ref", None)
+                        self._sync_external_exit(symbol, pos, orig_qty, current_price, f"EXT_CLOSE({reason})")
+                        return
+                    elif len(_cands) == 0 and _b_qty is not None and (
+                        (not is_short and _b_qty == orig_qty)
+                        or (is_short and _b_qty == -orig_qty)
+                    ):
+                        self.pending_orders.pop(ext_ref, None)
+                        pos.pop("exit_ext_ref", None)
+                        rej_count = int(pos.get("exit_reject_count") or 0) + 1
+                        pos["exit_reject_count"] = rej_count
+                        self._log_exec_audit(
+                            symbol, exit_side, current_price, limit_price, 0.0, orig_qty, 0,
+                            "AMBIGUOUS_RETRY", res.message, pos.get("stop_loss_pct", self.stop_loss_pct), ext_ref=ext_ref,
+                        )
+                        if rej_count >= MAX_EXIT_REJECTS:
+                            self._require_review(symbol, f"Exit HTTP/ambiguous failure {rej_count}x ({res.message})")
+                        else:
+                            pos["closing"] = False
+                            self._save_daily_state()
+                            print(f"\n[!] EXIT {symbol} absent in OMS after AMBIGUOUS ({res.message[:110]}) — retry {rej_count}/{MAX_EXIT_REJECTS} unlocked.\n")
+                        return
+                except Exception as _rec_exc:
+                    res = res._replace(message=f"{res.message} | recovery check failed: {type(_rec_exc).__name__}: {_rec_exc}")
+            if not resolved_oid:
+                # Keep pos["closing"] = True so no duplicate SELL can be placed.
+                pending_exit["status"] = "AMBIGUOUS"
+                pending_exit["order_id"] = res.order_id
+                pending_exit["note"] = res.message
+                pending_exit["updated_at"] = now_ist().strftime("%Y-%m-%d %H:%M:%S")
+                self._log_exec_audit(
+                    symbol, exit_side, current_price, limit_price, 0.0, orig_qty, 0,
+                    "AMBIGUOUS", res.message, pos.get("stop_loss_pct", self.stop_loss_pct), ext_ref=ext_ref, order_id=res.order_id,
+                )
+                self._require_review(symbol, f"Ambiguous exit submission ({res.message})")
+                return
+            res = res._replace(order_id=resolved_oid)
 
         pending_exit["order_id"] = res.order_id
         pending_exit["status"] = "SUBMITTED"
@@ -1754,6 +1924,34 @@ class HDFCBrokerExecutor:
         if not pos or current_price <= 0:
             return
         pos["last_price"] = current_price
+        if self.is_live and not pos.get("closing") and not self._has_unresolved_symbol_order(symbol):
+            _now_m = time.monotonic()
+            _last_m = self._last_pos_sync_mono.get(symbol)
+            if _last_m is None:
+                self._last_pos_sync_mono[symbol] = _now_m
+            elif (_now_m - _last_m) >= 60.0:
+                self._last_pos_sync_mono[symbol] = _now_m
+                _is_s = bool(pos.get("is_short", False))
+                _prod = "INTRADAY" if _is_s else _norm_product(pos.get("product") or "DELIVERY")
+                _key = (str(pos["security_id"]), _prod)
+                try:
+                    _b_qty = self._extract_broker_tday_qty(self.fetch_cumulative_positions()).get(_key)
+                except Exception:
+                    _b_qty = None
+                if _b_qty is not None and ((not _is_s and _b_qty <= 0) or (_is_s and _b_qty >= 0)):
+                    _found, _ex_px, _px_src, _ex_oid = self._find_external_exit_fill(
+                        str(pos["security_id"]), _prod, ("BUY" if _is_s else "SELL"),
+                        int(pos["quantity"]), str(pos.get("entry_time") or ""), float(current_price),
+                    )
+                    if _found:
+                        self._last_pos_sync_mono.pop(symbol, None)
+                        self._log_exec_audit(
+                            symbol, ("BUY" if _is_s else "SELL"), float(current_price), float(current_price),
+                            float(_ex_px), int(pos["quantity"]), int(pos["quantity"]), _px_src,
+                            "EXT_CLOSE(LIVE_SYNC)", float(pos.get("stop_loss_pct", self.stop_loss_pct)), order_id=_ex_oid,
+                        )
+                        self._apply_exit_fill(symbol, int(pos["quantity"]), float(_ex_px), "EXT_CLOSE(LIVE_SYNC)", _ex_oid, _px_src)
+                        return
         is_short = bool(pos.get("is_short", False))
         prior_peak = pos["peak_price"]
         if current_price > pos["peak_price"]:
