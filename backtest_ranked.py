@@ -88,7 +88,7 @@ SHORT_MIN_SCORE = 150.0
 ENABLE_TOP_GAINER = True
 TOP_GAINER_START = dtime(9, 35)
 TOP_GAINER_MIN_BREADTH_PCT = 0.20
-TOP_GAINER_CUTOFF = dtime(12, 0)
+TOP_GAINER_CUTOFF = dtime(11, 0)
 TOP_GAINER_MAX_RANK = 3
 TOP_GAINER_MIN_TURNOVER_INR = 20000000.0
 TOP_GAINER_MIN_INTRA_GAIN_PCT = 2.5
@@ -142,6 +142,8 @@ ATR_TRAIL_MIN_PCT = 1.5
 ATR_TRAIL_MAX_PCT = 2.0
 
 DECAY_ROI_1_BARS = 60
+DECAY_ROI_1_FADE_BARS = 30          # D1b: tighten decay lock to 30m when dBrd15 < -2%
+DECAY_ROI_1_FADE_SLOPE = -0.02
 DECAY_ROI_1_PEAK_PCT = 2.0
 DECAY_ROI_1_LOCK_PCT = 1.2
 DECAY_ROI_1_PEAK_FRAC = 0.75    # Peak-scaled 60m lock: max(1.2%, 55% of peak gain) when peak >= +2.5%
@@ -843,7 +845,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
     realized_net_today = 0.0
     halted_today = False
 
-    def simulate_trade_outcome(sym_name: str, entry_ts: str, buy_px: float, qty_shares: int, atr_pct: float = 1.0):
+    def simulate_trade_outcome(sym_name: str, entry_ts: str, buy_px: float, qty_shares: int, atr_pct: float = 1.0, decay_bars: int = DECAY_ROI_1_BARS):
         s_bars = session_bars_by_sym.get(sym_name, [])
         post_bars = [b for b in s_bars if str(b.get("timestamp", "")) > entry_ts]
         eod_px = float(s_bars[-1]["close"]) if s_bars else buy_px
@@ -960,7 +962,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 exit_ts = b_ts
                 reason = "BE(+0.35%)"
                 break
-            if DECAY_ROI_1_BARS and b_idx >= DECAY_ROI_1_BARS and peak_px >= buy_px * (1.0 + DECAY_ROI_1_PEAK_PCT / 100.0):
+            if decay_bars and b_idx >= decay_bars and peak_px >= buy_px * (1.0 + DECAY_ROI_1_PEAK_PCT / 100.0):
                 if DECAY_ROI_1_PEAK_FRAC > 0 and prev_pk >= buy_px * 1.025:
                     lock_pct = max(DECAY_ROI_1_LOCK_PCT, (((prev_pk - buy_px) / buy_px) * 100.0) * DECAY_ROI_1_PEAK_FRAC)
                     lock_px = buy_px * (1.0 + lock_pct / 100.0)
@@ -969,7 +971,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 else:
                     lock_px = buy_px * (1.0 + DECAY_ROI_1_LOCK_PCT / 100.0)
                     if lo <= lock_px:
-                        exit_px = lock_px; exit_ts = b_ts; reason = f"DECAY_{DECAY_ROI_1_BARS}M(+{DECAY_ROI_1_LOCK_PCT:.1f}%)"; break
+                        exit_px = lock_px; exit_ts = b_ts; reason = f"DECAY_{decay_bars}M(+{DECAY_ROI_1_LOCK_PCT:.1f}%)"; break
             if DECAY_ROI_2_BARS and b_idx >= DECAY_ROI_2_BARS and peak_px >= buy_px * (1.0 + DECAY_ROI_2_PEAK_PCT / 100.0):
                 lock_px = buy_px * (1.0 + DECAY_ROI_2_LOCK_PCT / 100.0)
                 if lo <= lock_px:
@@ -1229,6 +1231,13 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                         if verbose:
                             print(f"  #{rank_idx:<2} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f}  --> [TURN-SHADOW: ₹{_turn_cr:.1f}Cr > ₹{MAX_MOM_TURNOVER_CR:.0f}Cr]")
                 buy_ts, buy_price = ts, a.current_price
+                _cur_slope15 = brd_slope15_at_ts.get(ts, 0.0) if b_tot_cur > 0 else 0.0
+                a.breadth_slope15 = _cur_slope15
+                _eff_decay = (
+                    DECAY_ROI_1_FADE_BARS
+                    if (DECAY_ROI_1_FADE_BARS and _cur_slope15 < DECAY_ROI_1_FADE_SLOPE)
+                    else DECAY_ROI_1_BARS
+                )
                 if replay is not None:
                     trade = replay.simulate(a, ts, eff_slot, atr_val, day_loss_cap + realized_pnl_today,
                                             prior_entries=len(bought_trades))
@@ -1242,7 +1251,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                         if verbose:
                             print(f"  #{rank_idx:<2} {tag} {a.symbol:<12} | ₹{a.current_price:>8.2f} | Gain: {a.price_change_pct:+6.2f}% | RVOL: {a.rvol:6.2f}x | Score: {score:8.2f}  --> [SKIPPED: Safe slot ₹{eff_slot:,.0f} < share price]")
                         continue
-                    exit_ts, exit_px, peak_px, pnl_val, reason = simulate_trade_outcome(a.symbol, ts, a.current_price, qty, atr_val)
+                    exit_ts, exit_px, peak_px, pnl_val, reason = simulate_trade_outcome(a.symbol, ts, a.current_price, qty, atr_val, decay_bars=_eff_decay)
                 tr_fee = simulated_fees(buy_price, exit_px, qty)
                 prev_net_today = realized_net_today
                 realized_pnl_today += pnl_val

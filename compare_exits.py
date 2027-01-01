@@ -16,7 +16,7 @@ RULES = ("recovery", "profit")
 EXIT_STUDY = ("dynamic", "half_first_top", "top5m", "all5m")
 
 
-def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
+def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip, decay_bars=60):
     """Apply prior peaks only. A stop takes precedence over an intrabar target."""
     gap = -100 < atr < 0
     wash = -200 < atr <= -100
@@ -64,7 +64,7 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip):
                     stops.append((floor, "STALL_60M"))
             if ranked.BREAKEVEN_ACTIVATE_PCT and gain >= ranked.BREAKEVEN_ACTIVATE_PCT:
                 stops.append((entry * 1.0035, "BE"))
-            if held >= 60 and gain >= 2:
+            if decay_bars and held >= decay_bars and gain >= 2:
                 lock = max(1.2, .75 * gain if gain >= 2.5 else 0)
                 stops.append((entry * (1 + lock / 100), "decay"))
             if gain >= 4:
@@ -120,8 +120,14 @@ class Replay:
         qty = int(slot // entry)
         if qty < 1:
             return None
+        b_slope15 = float(getattr(alert, "breadth_slope15", 0.0) or 0.0)
+        decay_bars = (
+            ranked.DECAY_ROI_1_FADE_BARS
+            if (ranked.DECAY_ROI_1_FADE_BARS and b_slope15 < ranked.DECAY_ROI_1_FADE_SLOPE)
+            else ranked.DECAY_ROI_1_BARS
+        )
         outcome = simulate_exit(bars, start, entry, qty, atr, room, self.rule,
-                                alert.direction == "TOP GAINER SURGE", self.slip)
+                                alert.direction == "TOP GAINER SURGE", self.slip, decay_bars=decay_bars)
         if not outcome or not bar["volume"] or bar["low"] == bar["high"]:
             self.problem = f"{alert.symbol} at {stamp} has missing or ambiguous fills"
             return None

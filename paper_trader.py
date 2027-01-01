@@ -95,6 +95,7 @@ class PaperPosition:
     trough_price: float = 0.0
     is_exc: bool = False
     is_htf: bool = False
+    decay_roi_1_bars: int = 60
 
 
 def _day(ts: str) -> str:
@@ -151,6 +152,8 @@ class PaperTrader:
         atr_trail_min_pct: float = 2.0,
         atr_trail_max_pct: float = 2.5,
         decay_roi_1_bars: int = 60,
+        decay_roi_1_fade_bars: int = 30,
+        decay_roi_1_fade_slope: float = -0.02,
         decay_roi_1_peak_pct: float = 2.0,
         decay_roi_1_lock_pct: float = 1.2,
         decay_roi_1_peak_frac: float = 0.75,
@@ -207,6 +210,8 @@ class PaperTrader:
         self.atr_trail_max_pct = float(atr_trail_max_pct)
 
         self.decay_roi_1_bars = int(decay_roi_1_bars)
+        self.decay_roi_1_fade_bars = int(decay_roi_1_fade_bars)
+        self.decay_roi_1_fade_slope = float(decay_roi_1_fade_slope)
         self.decay_roi_1_peak_pct = float(decay_roi_1_peak_pct)
         self.decay_roi_1_lock_pct = float(decay_roi_1_lock_pct)
         self.decay_roi_1_peak_frac = float(decay_roi_1_peak_frac)
@@ -483,6 +488,12 @@ class PaperTrader:
         self.day_traded_syms[self.current_day] = sorted(self.traded_syms_today)
         self.day_trades[self.current_day] = self.trades_today
 
+        _b_slope15 = float(getattr(alert, "breadth_slope15", 0.0) or 0.0)
+        pos_decay_1_bars = (
+            self.decay_roi_1_fade_bars
+            if (self.decay_roi_1_fade_bars and _b_slope15 < self.decay_roi_1_fade_slope)
+            else self.decay_roi_1_bars
+        )
         pos = PaperPosition(
             symbol=symbol,
             entry_time=entry_time,
@@ -505,6 +516,7 @@ class PaperTrader:
             trough_price=entry_price,
             is_exc=is_exc_eff,
             is_htf=is_htf,
+            decay_roi_1_bars=pos_decay_1_bars,
         )
         self.open_positions[symbol] = pos
         self._save_state()
@@ -720,15 +732,16 @@ class PaperTrader:
                 self._exit_position(symbol, current_price, timestamp, f"BREAKEVEN_LOCK(pk+{self.breakeven_activate_pct}%)")
                 return
 
-        # 1e. Time-Decay ROI Locks
-        if self.decay_roi_1_bars and bars_held >= self.decay_roi_1_bars and peak_px >= entry_px * (1.0 + self.decay_roi_1_peak_pct / 100.0):
+        # 1e. Time-Decay ROI Locks (D1b: 30m on fading tape dBrd15 < -2%, else 60m)
+        eff_decay_1 = int(getattr(pos, "decay_roi_1_bars", self.decay_roi_1_bars) or self.decay_roi_1_bars)
+        if eff_decay_1 and bars_held >= eff_decay_1 and peak_px >= entry_px * (1.0 + self.decay_roi_1_peak_pct / 100.0):
             if self.decay_roi_1_peak_frac > 0 and peak_px >= entry_px * 1.025:
                 lock_pct = max(self.decay_roi_1_lock_pct, (((peak_px - entry_px) / entry_px) * 100.0) * self.decay_roi_1_peak_frac)
                 if current_price <= entry_px * (1.0 + lock_pct / 100.0):
-                    self._exit_position(symbol, current_price, timestamp, f"DYN_DECAY_{self.decay_roi_1_bars}M(+{lock_pct:.1f}%)")
+                    self._exit_position(symbol, current_price, timestamp, f"DYN_DECAY_{eff_decay_1}M(+{lock_pct:.1f}%)")
                     return
             elif current_price <= entry_px * (1.0 + self.decay_roi_1_lock_pct / 100.0):
-                self._exit_position(symbol, current_price, timestamp, f"DECAY_{self.decay_roi_1_bars}M(+{self.decay_roi_1_lock_pct:.1f}%)")
+                self._exit_position(symbol, current_price, timestamp, f"DECAY_{eff_decay_1}M(+{self.decay_roi_1_lock_pct:.1f}%)")
                 return
         if self.decay_roi_2_bars and bars_held >= self.decay_roi_2_bars and peak_px >= entry_px * (1.0 + self.decay_roi_2_peak_pct / 100.0):
             if current_price <= entry_px * (1.0 + self.decay_roi_2_lock_pct / 100.0):

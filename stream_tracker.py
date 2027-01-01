@@ -94,7 +94,7 @@ ENABLE_TOP_GAINER = True
 ENABLE_STANDALONE_TOP_SLEEVE = False
 TOP_GAINER_START = dtime(9, 35)
 TOP_GAINER_MIN_BREADTH_PCT = 0.20
-TOP_GAINER_CUTOFF = dtime(12, 0)
+TOP_GAINER_CUTOFF = dtime(11, 0)
 TOP_GAINER_MAX_RANK = 3
 TOP_GAINER_MIN_TURNOVER_INR = 20000000.0
 TOP_GAINER_MIN_INTRA_GAIN_PCT = 2.5
@@ -146,6 +146,8 @@ ATR_TRAIL_MULT = 1.2
 ATR_TRAIL_MIN_PCT = 1.5
 ATR_TRAIL_MAX_PCT = 2.0
 DECAY_ROI_1_BARS = 60
+DECAY_ROI_1_FADE_BARS = 30          # D1b: tighten decay lock to 30m when dBrd15 < -2%
+DECAY_ROI_1_FADE_SLOPE = -0.02
 DECAY_ROI_1_PEAK_PCT = 2.0
 DECAY_ROI_1_LOCK_PCT = 1.2
 DECAY_ROI_1_PEAK_FRAC = 0.75    # Peak-scaled 60m lock: max(1.2%, 55% of peak gain) when peak >= +2.5%
@@ -229,6 +231,8 @@ def make_tracker(paper_type=PaperTrader, **journal):
             atr_trail_min_pct=ATR_TRAIL_MIN_PCT,
             atr_trail_max_pct=ATR_TRAIL_MAX_PCT,
             decay_roi_1_bars=DECAY_ROI_1_BARS,
+            decay_roi_1_fade_bars=DECAY_ROI_1_FADE_BARS,
+            decay_roi_1_fade_slope=DECAY_ROI_1_FADE_SLOPE,
             decay_roi_1_peak_pct=DECAY_ROI_1_PEAK_PCT,
             decay_roi_1_lock_pct=DECAY_ROI_1_LOCK_PCT,
             decay_roi_2_bars=DECAY_ROI_2_BARS,
@@ -279,6 +283,8 @@ def make_tracker(paper_type=PaperTrader, **journal):
         atr_trail_min_pct=ATR_TRAIL_MIN_PCT,
         atr_trail_max_pct=ATR_TRAIL_MAX_PCT,
         decay_roi_1_bars=DECAY_ROI_1_BARS,
+        decay_roi_1_fade_bars=DECAY_ROI_1_FADE_BARS,
+        decay_roi_1_fade_slope=DECAY_ROI_1_FADE_SLOPE,
         decay_roi_1_peak_pct=DECAY_ROI_1_PEAK_PCT,
         decay_roi_1_lock_pct=DECAY_ROI_1_LOCK_PCT,
         decay_roi_2_bars=DECAY_ROI_2_BARS,
@@ -446,13 +452,11 @@ def minute_number(t):
 
 
 def has_entry_history(minutes, end, direction, *, late, confirmed=False):
-    """Require a continuous trigger window plus its confirmation on a late start."""
+    """Require a continuous trigger window plus its confirmation bar ending at `end`."""
     if direction == "OPENING GAP SURGE":
         return end == OPEN_MINUTE and OPEN_MINUTE in minutes
     if not OPEN_MINUTE <= end < minute_number(MARKET_CLOSE) or direction not in LATE_WINDOWS:
         return False
-    if not late:
-        return len(minutes) >= end - OPEN_MINUTE + 1 and all(m in minutes for m in range(OPEN_MINUTE, end + 1))
     required = LATE_WINDOWS[direction] + int(confirmed)
     start = end - required + 1
     return start >= OPEN_MINUTE and all(m in minutes for m in range(start, end + 1))
@@ -713,7 +717,7 @@ async def stream_and_track():
     seen_minutes = {}
     # Use the first market quote, since even an on-time launch can connect late.
     late_session = None
-    leaderboard = ClosedLeaderboard(symbols_list) if not RECORD_ONLY else None
+    leaderboard = ClosedLeaderboard(symbols_list, minimum_coverage=0.65) if not RECORD_ONLY else None
 
     k5 = 2.0 / (5.0 + 1.0)
     k15 = 2.0 / (15.0 + 1.0)
@@ -725,7 +729,12 @@ async def stream_and_track():
         today_bars = [b for b in bars if str(b.get("timestamp", "")).startswith(today_str)]
 
         if prior_bars:
-            prev_close_map[sym] = float(prior_bars[-1].get("nse_prev_close") or prior_bars[-1]["close"])
+            if not (prev_close_map.get(sym, 0.0) > 0):
+                _nse_pc = prior_bars[-1].get("nse_prev_close")
+                if not _nse_pc:
+                    from backtest_ranked import compute_nse_prev_close as _compute_nse_pc
+                    _nse_pc = _compute_nse_pc(prior_bars)
+                prev_close_map[sym] = float(_nse_pc or prior_bars[-1]["close"])
             detector.seed_history(sym, prior_bars)
             vol_windows[sym] = deque((int(b.get("volume", 0)) for b in prior_bars[-20:]), maxlen=20)
         else:
@@ -955,7 +964,8 @@ async def stream_and_track():
 
             else:
                 if symbol in getattr(trader, "open_positions", {}):
-                    trader.update_price(symbol, close_p, bar["timestamp"], is_bar_close=True)
+                    _cur_live_px = last_ltp.get(symbol, close_p)
+                    trader.update_price(symbol, _cur_live_px, now_ist().strftime("%Y-%m-%d %H:%M:%S"), is_bar_close=True)
 
             avg_vol = (sum(vw) / len(vw)) if vw else 0.0
             rvol = (vol / avg_vol) if avg_vol > 0 else 0.0
@@ -987,7 +997,7 @@ async def stream_and_track():
                         dtime(12, 3) if is_htf_p else (
                             dtime(14, 17) if is_vr_p else (
                                 dtime(14, 27) if getattr(pend["alert"], "is_pm_wash", False) else (
-                                    dtime(13, 32) if (is_sh_p or is_tg_p) else dtime(12, 32)
+                                    dtime(11, 3) if is_tg_p else (dtime(13, 32) if is_sh_p else dtime(12, 32))
                                 )
                             )
                         )
@@ -1664,7 +1674,7 @@ async def stream_and_track():
                 eligible.append((sc_a, al_a))
             elif getattr(al_a, "is_top_gainer", False):
                 al_a.is_exc = False
-                if not ENABLE_TOP_GAINER or now_t.time() > dtime(13, 33) or al_a.symbol in top_gainer_fired:
+                if not ENABLE_TOP_GAINER or now_t.time() > dtime(11, 3) or al_a.symbol in top_gainer_fired:
                     continue
                 _cat_top = catalyst_engine.get_catalyst(al_a.symbol, now_t) if (ENABLE_P8_CATALYST and catalyst_engine is not None) else None
                 if TOP_GAINER_MIN_BREADTH_PCT > 0 and b_tot >= 100 and b_ratio < TOP_GAINER_MIN_BREADTH_PCT and not _cat_top:
@@ -1672,9 +1682,9 @@ async def stream_and_track():
                     continue
                 if getattr(trader, "trades_today", 0) > 0:
                     std_sec_ok = (
-                        al_a.rvol >= 8.0
+                        al_a.rvol >= 4.0
                         and al_a.price_change_pct <= 9.5
-                        and sc_a >= 500.0
+                        and sc_a >= 400.0
                         and al_a.current_price >= 100.0
                         and (dtime(10, 15) <= (_parse_bar_time(al_a.timestamp) or now_t.time()) <= dtime(13, 15))
                     )
@@ -1791,11 +1801,13 @@ async def stream_and_track():
                 )
                 _ls = last_seen.get(alert.symbol)
                 _ls_naive = _ls.replace(tzinfo=None) if _ls is not None else None
-                if (not 60 <= elapsed < 120 or not ready
-                        or _ls_naive is None
-                        or _ls_naive < stamp + timedelta(minutes=1)
-                        or (_now_naive - _ls_naive).total_seconds() > 5):
-                    print(f"[{_mode_tag}] Skipped {alert.symbol} due to a gap or stale quote.", flush=True)
+                _quote_age = (_now_naive - _ls_naive).total_seconds() if _ls_naive is not None else 999.0
+                if not 60 <= elapsed < 120 or not ready or _ls_naive is None or _quote_age > 15:
+                    print(
+                        f"[{_mode_tag}] Skipped {alert.symbol} due to a gap or stale quote "
+                        f"(ready={ready}, elapsed={elapsed:.1f}s, quote_age={_quote_age:.1f}s).",
+                        flush=True,
+                    )
                     continue
                 if (getattr(alert, "is_short_orl", False) or getattr(alert, "is_top_loser", False)
                         or alert.direction not in {"OPENING GAP SURGE", "GRADUAL CLIMBER",

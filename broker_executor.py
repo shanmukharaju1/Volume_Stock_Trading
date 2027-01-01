@@ -4,6 +4,7 @@ import io
 import json
 import math
 import os
+import re
 import time
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -29,8 +30,9 @@ LIVE_DAILY_STATE_FILE = BASE_DIR / "live_daily_state.json"
 HDFC_MASTER_CACHE = BASE_DIR / "hdfc_security_master.csv"
 
 HDFC_ALL_IN_COST_RATE = 0.001542
-ENTRY_SLIPPAGE_PCT = 0.0005  # +0.05% max entry cap (protects 0.55%-0.75% early stops)
+ENTRY_SLIPPAGE_PCT = 0.0020  # +0.20% marketable-limit cap (fills at best ask via NSE price improvement; avoids missing breakout rockets)
 EXIT_SLIPPAGE_PCT = 0.002    # Limit buffer for exits; still verified via Order/Trade Book
+NO_FT_SL_EXIT_SLIPPAGE_PCT = 0.0015  # Attempt-1 tight near-touch limit for NO_FT_SL (prevents -40bps midcap sweep)
 MAX_ENTRY_NOTIONAL = Decimal("100000")
 DEFAULT_USER_AGENT = "HDFCInvestRightBot/1.0"
 CONNECT_TIMEOUT_SEC = 5.0
@@ -69,7 +71,7 @@ ACTIVE_STATUSES = {
     "PARTIALLY FILLED",
     "PARTIALLY_FILLED",
 }
-DEFINITE_REJECT_HTTP = {400, 401, 403, 422}
+DEFINITE_REJECT_HTTP = {400, 401, 403, 404, 422}
 ERROR_STATUS_WORDS = {"error", "failed", "failure", "rejected"}
 PRODUCT_ALIASES = {
     "DELIVERY": "DELIVERY",
@@ -95,6 +97,38 @@ def round_to_tick(price: float, tick_paise: int = 5) -> float:
     p = Decimal(str(price))
     rounded = (p / step).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * step
     return float(rounded)
+
+
+def _parse_circuit_band(message: str) -> Optional[tuple[float, float]]:
+    msg = str(message or "")
+    if "circuit" not in msg.lower():
+        return None
+    m = re.search(r":\s*([0-9]+(?:\.[0-9]+)?)\s*-\s*([0-9]+(?:\.[0-9]+)?)", msg)
+    if not m:
+        return None
+    try:
+        lo, hi = float(m.group(1)), float(m.group(2))
+    except ValueError:
+        return None
+    return (lo, hi) if (0 < lo < hi) else None
+
+
+def _clamp_to_circuit(price: float, tick_paise: int, lo: Optional[float], hi: Optional[float]) -> float:
+    step = max(int(tick_paise), 1) / 100.0
+    p = round_to_tick(price, tick_paise)
+    if lo is not None and lo > 0:
+        lo_t = round_to_tick(lo, tick_paise)
+        if lo_t < lo - 1e-9:
+            lo_t = round_to_tick(lo_t + step, tick_paise)
+        if p < lo_t:
+            p = lo_t
+    if hi is not None and hi > 0:
+        hi_t = round_to_tick(hi, tick_paise)
+        if hi_t > hi + 1e-9:
+            hi_t = round_to_tick(hi_t - step, tick_paise)
+        if p > hi_t:
+            p = hi_t
+    return p
 
 
 def _norm_product(raw: object) -> str:
@@ -297,6 +331,8 @@ class HDFCBrokerExecutor:
         atr_trail_min_pct: float = 2.0,
         atr_trail_max_pct: float = 2.5,
         decay_roi_1_bars: int = 60,
+        decay_roi_1_fade_bars: int = 30,
+        decay_roi_1_fade_slope: float = -0.02,
         decay_roi_1_peak_pct: float = 2.0,
         decay_roi_1_lock_pct: float = 1.2,
         decay_roi_1_peak_frac: float = 0.75,
@@ -338,7 +374,9 @@ class HDFCBrokerExecutor:
         self.atr_trail_mult = atr_trail_mult
         self.atr_trail_min_pct = atr_trail_min_pct
         self.atr_trail_max_pct = atr_trail_max_pct
-        self.decay_roi_1_bars = decay_roi_1_bars
+        self.decay_roi_1_bars = int(decay_roi_1_bars)
+        self.decay_roi_1_fade_bars = int(decay_roi_1_fade_bars)
+        self.decay_roi_1_fade_slope = float(decay_roi_1_fade_slope)
         self.decay_roi_1_peak_pct = decay_roi_1_peak_pct
         self.decay_roi_1_lock_pct = decay_roi_1_lock_pct
         self.decay_roi_1_peak_frac = float(decay_roi_1_peak_frac)
@@ -1093,6 +1131,7 @@ class HDFCBrokerExecutor:
                 "tick_paise": int(pending.get("tick_paise") or 5),
                 "stop_loss_pct": float(pending.get("stop_loss_pct") or self.stop_loss_pct),
                 "trail_drop_pct": float(pending.get("trail_drop_pct") or self.trail_drop_pct),
+                "decay_roi_1_bars": int(pending.get("decay_roi_1_bars") or self.decay_roi_1_bars),
                 "bars_held": 0,
                 "closing": False,
                 "exit_reject_count": 0,
@@ -1548,6 +1587,14 @@ class HDFCBrokerExecutor:
             size_notes.append(f"conf {conf_scale:.2f}x")
         if a3_capped:
             size_notes.append("A3-50%")
+        _b_slope15 = float(getattr(alert, "breadth_slope15", 0.0) or 0.0)
+        pos_decay_1_bars = (
+            self.decay_roi_1_fade_bars
+            if (self.decay_roi_1_fade_bars and _b_slope15 < self.decay_roi_1_fade_slope)
+            else self.decay_roi_1_bars
+        )
+        if pos_decay_1_bars != self.decay_roi_1_bars:
+            size_notes.append(f"fade-decay {pos_decay_1_bars}m")
         size_lbl = f" [{' | '.join(size_notes)}]" if size_notes else ""
         limit_price = round_to_tick(ltp * (1.0 + ENTRY_SLIPPAGE_PCT), meta["tick_paise"])
         if not math.isfinite(limit_price) or limit_price <= 0:
@@ -1576,6 +1623,7 @@ class HDFCBrokerExecutor:
             "signal_ltp": ltp,
             "stop_loss_pct": pos_sl_pct,
             "trail_drop_pct": pos_tr_drop,
+            "decay_roi_1_bars": pos_decay_1_bars,
             "is_early_gap": is_early_gap,
             "is_pm_wash": is_pm_wash,
             "is_htf": is_htf,
@@ -1676,7 +1724,8 @@ class HDFCBrokerExecutor:
             return
         reason_u = str(reason or "").upper()
         is_eod_exit = "EOD" in reason_u
-        is_urgent_exit = is_eod_exit or ("SL" in reason_u) or ("MAX_LOSS" in reason_u)
+        is_no_ft_sl = "NO_FT_SL" in reason_u
+        is_urgent_exit = is_eod_exit or ("MAX_LOSS" in reason_u) or (("SL" in reason_u) and not is_no_ft_sl)
         last_attempt = float(pos.get("last_exit_attempt_ts") or 0.0)
         if self.is_live and not is_eod_exit and last_attempt > 0 and (time.monotonic() - last_attempt) < EXIT_RETRY_COOLDOWN_SEC:
             return
@@ -1710,13 +1759,20 @@ class HDFCBrokerExecutor:
         if rej_so_far >= 2:
             eff_exit_slip = max(EXIT_SLIPPAGE_PCT, 0.015)
         elif rej_so_far == 1:
-            eff_exit_slip = max(EXIT_SLIPPAGE_PCT, 0.008)
+            eff_exit_slip = max(EXIT_SLIPPAGE_PCT, 0.004) if is_no_ft_sl else max(EXIT_SLIPPAGE_PCT, 0.008)
+        elif is_no_ft_sl:
+            eff_exit_slip = NO_FT_SL_EXIT_SLIPPAGE_PCT
         elif is_urgent_exit:
             eff_exit_slip = max(EXIT_SLIPPAGE_PCT, 0.004)
         else:
             eff_exit_slip = EXIT_SLIPPAGE_PCT
         exit_mult = (1.0 + eff_exit_slip) if is_short else (1.0 - eff_exit_slip)
-        limit_price = round_to_tick(current_price * exit_mult, pos["tick_paise"])
+        limit_price = _clamp_to_circuit(
+            current_price * exit_mult,
+            pos["tick_paise"],
+            pos.get("circuit_low"),
+            pos.get("circuit_high"),
+        )
         pos["last_exit_limit_px"] = limit_price
 
         if not self.is_live:
@@ -1781,6 +1837,10 @@ class HDFCBrokerExecutor:
         if res.outcome == "REJECTED":
             self.pending_orders.pop(ext_ref, None)
             pos.pop("exit_ext_ref", None)
+            _cb = _parse_circuit_band(res.message)
+            if _cb is not None:
+                pos["circuit_low"], pos["circuit_high"] = _cb
+                print(f"[*] {symbol}: captured circuit band ₹{_cb[0]:.2f}-₹{_cb[1]:.2f}; clamping retry exit limit.")
             rej_count = int(pos.get("exit_reject_count") or 0) + 1
             pos["exit_reject_count"] = rej_count
             self._log_exec_audit(
@@ -1885,6 +1945,10 @@ class HDFCBrokerExecutor:
             self.pending_orders.pop(ext_ref, None)
             pos.pop("exit_order_id", None)
             pos.pop("exit_ext_ref", None)
+            _cb = _parse_circuit_band(fill_note)
+            if _cb is not None:
+                pos["circuit_low"], pos["circuit_high"] = _cb
+                print(f"[*] {symbol}: captured circuit band ₹{_cb[0]:.2f}-₹{_cb[1]:.2f}; clamping retry exit limit.")
             rej_count = int(pos.get("exit_reject_count") or 0) + 1
             pos["exit_reject_count"] = rej_count
             if rej_count >= MAX_EXIT_REJECTS:
@@ -2073,14 +2137,15 @@ class HDFCBrokerExecutor:
                 self._exit_position(symbol, current_price, f"BREAKEVEN_LOCK(pk+{self.breakeven_activate_pct}%)")
                 return
 
-        if self.decay_roi_1_bars and bars_held >= self.decay_roi_1_bars and peak_px >= entry_px * (1.0 + self.decay_roi_1_peak_pct / 100.0):
+        eff_decay_1 = int(pos.get("decay_roi_1_bars") or self.decay_roi_1_bars)
+        if eff_decay_1 and bars_held >= eff_decay_1 and peak_px >= entry_px * (1.0 + self.decay_roi_1_peak_pct / 100.0):
             if self.decay_roi_1_peak_frac > 0 and peak_px >= entry_px * 1.025:
                 lock_pct = max(self.decay_roi_1_lock_pct, (((peak_px - entry_px) / entry_px) * 100.0) * self.decay_roi_1_peak_frac)
                 if current_price <= entry_px * (1.0 + lock_pct / 100.0):
-                    self._exit_position(symbol, current_price, f"DYN_DECAY_{self.decay_roi_1_bars}M(+{lock_pct:.1f}%)")
+                    self._exit_position(symbol, current_price, f"DYN_DECAY_{eff_decay_1}M(+{lock_pct:.1f}%)")
                     return
             elif current_price <= entry_px * (1.0 + self.decay_roi_1_lock_pct / 100.0):
-                self._exit_position(symbol, current_price, f"DECAY_{self.decay_roi_1_bars}M(+{self.decay_roi_1_lock_pct:.1f}%)")
+                self._exit_position(symbol, current_price, f"DECAY_{eff_decay_1}M(+{self.decay_roi_1_lock_pct:.1f}%)")
                 return
         if self.decay_roi_2_bars and bars_held >= self.decay_roi_2_bars and peak_px >= entry_px * (1.0 + self.decay_roi_2_peak_pct / 100.0):
             if current_price <= entry_px * (1.0 + self.decay_roi_2_lock_pct / 100.0):
