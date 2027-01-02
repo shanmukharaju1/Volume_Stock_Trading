@@ -110,7 +110,7 @@ def first_top_budget(slot: float, direction: str, prior_entries: int) -> float:
 def stalled_breakout_floor(entry: float, peak: float, held_minutes: int, *,
                            peak_fraction: float = STALL_PEAK_FRACTION) -> float:
     """Supplement the existing, stronger 2% peak locks for TOP and VOL only."""
-    if held_minutes >= 60 and entry > 0 and entry * (1 + peak_fraction) <= peak < entry * 1.02:
+    if held_minutes >= 60 and entry > 0 and entry * (1 + peak_fraction) <= peak < entry * 1.015:
         return entry * 1.0035
     return 0.0
 
@@ -154,8 +154,8 @@ class PaperTrader:
         decay_roi_1_bars: int = 60,
         decay_roi_1_fade_bars: int = 30,
         decay_roi_1_fade_slope: float = -0.02,
-        decay_roi_1_peak_pct: float = 2.0,
-        decay_roi_1_lock_pct: float = 1.2,
+        decay_roi_1_peak_pct: float = 1.5,
+        decay_roi_1_lock_pct: float = 0.8,
         decay_roi_1_peak_frac: float = 0.75,
         decay_roi_2_bars: int = 0,
         decay_roi_2_peak_pct: float = 1.2,
@@ -442,7 +442,7 @@ class PaperTrader:
             pos_sl_pct = min(max(1.3 * (atr_pct if atr_pct and atr_pct > 0 else 1.0), 0.85), 1.5)
             pos_tr_drop = 1.2
         elif is_htf:
-            pos_sl_pct = float(getattr(alert, "htf_sl_pct", 1.75) or 1.75)
+            pos_sl_pct = float(getattr(alert, "htf_sl_pct", 1.50) or 1.50)
             pos_tr_drop = float(getattr(alert, "htf_trail_drop_pct", 2.5) or 2.5)
         elif atr_pct and atr_pct > 0 and self.atr_sl_mult:
             pos_sl_pct = min(max(self.atr_sl_mult * atr_pct, self.atr_sl_min_pct), self.atr_sl_max_pct)
@@ -735,7 +735,7 @@ class PaperTrader:
         # 1e. Time-Decay ROI Locks (D1b: 30m on fading tape dBrd15 < -2%, else 60m)
         eff_decay_1 = int(getattr(pos, "decay_roi_1_bars", self.decay_roi_1_bars) or self.decay_roi_1_bars)
         if eff_decay_1 and bars_held >= eff_decay_1 and peak_px >= entry_px * (1.0 + self.decay_roi_1_peak_pct / 100.0):
-            if self.decay_roi_1_peak_frac > 0 and peak_px >= entry_px * 1.025:
+            if self.decay_roi_1_peak_frac > 0 and peak_px >= entry_px * (1.0 + self.decay_roi_1_peak_pct / 100.0):
                 lock_pct = max(self.decay_roi_1_lock_pct, (((peak_px - entry_px) / entry_px) * 100.0) * self.decay_roi_1_peak_frac)
                 if current_price <= entry_px * (1.0 + lock_pct / 100.0):
                     self._exit_position(symbol, current_price, timestamp, f"DYN_DECAY_{eff_decay_1}M(+{lock_pct:.1f}%)")

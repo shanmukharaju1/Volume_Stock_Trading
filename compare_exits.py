@@ -64,8 +64,8 @@ def simulate_exit(bars, start, entry, qty, atr, room, rule, top, slip, decay_bar
                     stops.append((floor, "STALL_60M"))
             if ranked.BREAKEVEN_ACTIVATE_PCT and gain >= ranked.BREAKEVEN_ACTIVATE_PCT:
                 stops.append((entry * 1.0035, "BE"))
-            if decay_bars and held >= decay_bars and gain >= 2:
-                lock = max(1.2, .75 * gain if gain >= 2.5 else 0)
+            if decay_bars and held >= decay_bars and gain >= ranked.DECAY_ROI_1_PEAK_PCT:
+                lock = max(ranked.DECAY_ROI_1_LOCK_PCT, ranked.DECAY_ROI_1_PEAK_FRAC * gain)
                 stops.append((entry * (1 + lock / 100), "decay"))
             if gain >= 4:
                 stops.append((peak * (.988 if gain >= 6 else 1 - trail / 100), "trail"))

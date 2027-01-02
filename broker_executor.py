@@ -333,8 +333,8 @@ class HDFCBrokerExecutor:
         decay_roi_1_bars: int = 60,
         decay_roi_1_fade_bars: int = 30,
         decay_roi_1_fade_slope: float = -0.02,
-        decay_roi_1_peak_pct: float = 2.0,
-        decay_roi_1_lock_pct: float = 1.2,
+        decay_roi_1_peak_pct: float = 1.5,
+        decay_roi_1_lock_pct: float = 0.8,
         decay_roi_1_peak_frac: float = 0.75,
         decay_roi_2_bars: int = 0,
         decay_roi_2_peak_pct: float = 1.2,
@@ -1547,7 +1547,7 @@ class HDFCBrokerExecutor:
             pos_sl_pct = min(max(1.3 * (atr_pct if atr_pct and atr_pct > 0 else 1.0), 0.85), 1.5)
             pos_tr_drop = 1.2
         elif is_htf:
-            pos_sl_pct = float(getattr(alert, "htf_sl_pct", 1.75) or 1.75)
+            pos_sl_pct = float(getattr(alert, "htf_sl_pct", 1.50) or 1.50)
             pos_tr_drop = float(getattr(alert, "htf_trail_drop_pct", 2.5) or 2.5)
         elif atr_pct and atr_pct > 0 and self.atr_sl_mult:
             pos_sl_pct = min(max(self.atr_sl_mult * atr_pct, self.atr_sl_min_pct), self.atr_sl_max_pct)
@@ -2139,7 +2139,7 @@ class HDFCBrokerExecutor:
 
         eff_decay_1 = int(pos.get("decay_roi_1_bars") or self.decay_roi_1_bars)
         if eff_decay_1 and bars_held >= eff_decay_1 and peak_px >= entry_px * (1.0 + self.decay_roi_1_peak_pct / 100.0):
-            if self.decay_roi_1_peak_frac > 0 and peak_px >= entry_px * 1.025:
+            if self.decay_roi_1_peak_frac > 0 and peak_px >= entry_px * (1.0 + self.decay_roi_1_peak_pct / 100.0):
                 lock_pct = max(self.decay_roi_1_lock_pct, (((peak_px - entry_px) / entry_px) * 100.0) * self.decay_roi_1_peak_frac)
                 if current_price <= entry_px * (1.0 + lock_pct / 100.0):
                     self._exit_position(symbol, current_price, f"DYN_DECAY_{eff_decay_1}M(+{lock_pct:.1f}%)")

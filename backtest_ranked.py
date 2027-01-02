@@ -72,7 +72,7 @@ HTF_RISK_INR = 2500.0               # Risk-sized cap (₹2,500 / 2.5% -> ₹99,5
 HTF_POST_SL_RISK_INR = 2500.0        # Post-SL HTF risk cap (mode=ALL_HTF_3.5)
 HTF_ENABLE_POST_BASE_NON_GREEN = True
 FULL_CONFIRMATION_SCALE = True      # P2: deploy full 1.0x slot on wide-bar confirmations (fixed 1L)  # Also unlock HTF when trades_today > 0 and net <= 0
-HTF_SL_PCT = 1.75
+HTF_SL_PCT = 1.50
 HTF_TRAIL_ACTIVATE_PCT = 5.0
 HTF_TRAIL_DROP_PCT = 2.5
 HTF_PROG_TRAIL_ACTIVATE_PCT = 8.0
@@ -144,8 +144,8 @@ ATR_TRAIL_MAX_PCT = 2.0
 DECAY_ROI_1_BARS = 60
 DECAY_ROI_1_FADE_BARS = 30          # D1b: tighten decay lock to 30m when dBrd15 < -2%
 DECAY_ROI_1_FADE_SLOPE = -0.02
-DECAY_ROI_1_PEAK_PCT = 2.0
-DECAY_ROI_1_LOCK_PCT = 1.2
+DECAY_ROI_1_PEAK_PCT = 1.5
+DECAY_ROI_1_LOCK_PCT = 0.8
 DECAY_ROI_1_PEAK_FRAC = 0.75    # Peak-scaled 60m lock: max(1.2%, 55% of peak gain) when peak >= +2.5%
 VOL_TOP5_BYPASS_MIN_BREADTH = 0.25  # Allow Top-5 NSE Gainer [VOL] breakouts when breadth >= 25%
 ENABLE_P8_CATALYST = True
@@ -963,7 +963,7 @@ def run_ranked_backtest(historical_data: dict, target_date: str, verbose: bool =
                 reason = "BE(+0.35%)"
                 break
             if decay_bars and b_idx >= decay_bars and peak_px >= buy_px * (1.0 + DECAY_ROI_1_PEAK_PCT / 100.0):
-                if DECAY_ROI_1_PEAK_FRAC > 0 and prev_pk >= buy_px * 1.025:
+                if DECAY_ROI_1_PEAK_FRAC > 0 and prev_pk >= buy_px * (1.0 + DECAY_ROI_1_PEAK_PCT / 100.0):
                     lock_pct = max(DECAY_ROI_1_LOCK_PCT, (((prev_pk - buy_px) / buy_px) * 100.0) * DECAY_ROI_1_PEAK_FRAC)
                     lock_px = buy_px * (1.0 + lock_pct / 100.0)
                     if lo <= lock_px:
